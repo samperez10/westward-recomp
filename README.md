@@ -1,48 +1,54 @@
-# Westward Recomp (ARM64 Android & Linux Host)
+# Westward for Android
 
-Static x86-to-C11 recompilation of **Westward** (2007, Sandlot Games, v1.03 Encore) into a native 60 FPS **Android ARM64 (`arm64-v8a`)** port and headless Linux host build.
+Native **Android ARM64** port of **Westward** (2007, Sandlot Games), built for smooth touch play with full retail content, original soundtrack and 3D ambient audio, simultaneous RTS touch controls, automatic soft keyboard support, and a right-edge Quick Menu.
 
-> **Legal / Assets Notice:** This repository contains **zero** copyrighted retail game files (`*.exe`, `*.dll`, `*.data`, `*.zdata`). You must supply your own legally owned Windows copy of Westward v1.03 Encore.
+> **[Download Latest Android APK (`arm64-v8a`)](https://github.com/samperez10/westward-recomp/releases/tag/latest-apk)**
 
-## Architecture Highlights
+---
 
-- **De-SecuROM & Harvard Data Image (`tools/deobf_pe.py`):**
-  - Unpacks SecuROM 7 / Fairlight wrapper via Unicorn to OEP (`0x004CBAB8`), recovering all 214 imports across 9 DLLs and all 1,886 lazy/pre-resolved `ff 25` redirects.
-  - Resolves and patches 80 key-record IAT sites, 4 devirtualized struct helpers, 255 Idiom E encrypted calls, 31 overlapping `eb ff` anti-disassembly jumps, 23 `add [esp], delta` Idiom F wrappers, and 9 Idiom G obfuscated jumps — 0 failures.
-  - Classifies all 461 Idiom F descriptors (including wide-offset struct writes up to `+0xCEC`) into an O(1) binary-search table (`generated/securom_f_table.h`).
-  - Emits a Harvard-architecture `orig_image.bin` (`WWIM`) preserving unpatched post-decryption code bytes and 26 SecuROM code-as-data constant/anti-tamper pages (104 KB).
-- **Static Lifter (`tools/ww_lift.py`, `tools/lift.py`):**
-  - Lifts 12,764 functions / 355,540 x86 instructions (0 unhandled mnemonics) across 8 parallel C11 translation units compiled with `-O3 -fomit-frame-pointer`.
-  - Hooks `UIEditBox::SetFocus` (`0x00499480`), `UIEditBox::~UIEditBox` (`0x00499B30`), and `StateMenu::Update` (`0x004099F0`) for automatic Android IME and smart Back-button behavior.
-- **Native Runtime Shims (`runtime/`):**
-  - **GapiDraw 2.04 (`ww_gapidraw.c`):** 41-method MSVC `__thiscall` shim with a 16,384-slot O(1) open-addressing surface hash table, ARM64 NEON blitting (`AlphaBltFast`, `BltFast`, `FillRect`), `libjpeg`/Android `BitmapFactory` fallback for progressive Adobe JPEGs, and cooperative 60 FPS VSync presentation.
-  - **BASS 2.1 Audio (`ww_bass.c`):** Full OGG/WAV Music, SFX, and 3D positional Ambient audio via `miniaudio.h` + `stb_vorbis.c`.
-  - **Win32 + GDI + zlib1 (`win32_core.c`, `ww_gdi.c`, `ww_zlib.c`, `ww_vfs.c`):** Full `MessageBoxA` -> Android `AlertDialog` bridge, `GetCursorPos` touch border-parking (suppresses accidental PC edge-scrolling), `zlib1` `gzopen`/`gzread` decompression of `Westward_00.zdata` / `Westward_02.zdata`, and case-insensitive APK/host VFS.
+## Preview
 
-## Android Controls & UX
+| Main Menu | World Map | Town Gameplay |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/main_menu.png" alt="Westward Android Main Menu" height="200" /> | <img src="docs/screenshots/world_map.png" alt="Westward Android World Map" height="200" /> | <img src="docs/screenshots/tutorial_gameplay.png" alt="Westward Android Gameplay" height="200" /> |
 
-- **1-Finger Tap / Drag:** Left Mouse (drag settlers to jobs, lasso groups, UI buttons & sliders).
-- **2-Finger Drag:** Smooth Right-Mouse-Drag map panning (cleanly cancels any initial 1-finger press).
-- **2-Finger Quick Tap:** `Shift + Right-Click` group move command.
-- **Automatic Soft Keyboard (IME):** Pops up automatically when any in-game `UIEditBox` gains focus and smoothly pans the GLES2 viewport upward so the text box stays visible above the keyboard.
-- **Minimal Right-Edge Quick Menu (`‹`):** Auto-fading collapsible drawer with `Display: FIT 4:3 / FILL`, `1-Finger: Drag / Pan`, `Audio: ON / MUTED`, `Menu / Back (ESC)`, and `Exit Game`.
+---
 
-## Local Build & Verification (Linux Host)
+## Features
 
-```bash
-# 1. De-SecuROM & unpack retail Westward.exe
-python3 tools/deobf_pe.py --exe /path/to/Westward/Westward.exe --out work/unpacked --force-unpack
+- **Full Retail Content:** Complete campaign across all frontier towns, buildings, settlers, bandits, quests, disasters, and upgrades.
+- **Original Visuals & Audio:** Crisp `800×600` graphics with `FIT 4:3` (default, non-stretched) or `FILL` display modes, plus full OGG/WAV music, SFX, and 3D positional audio with seamless pause/resume recovery.
+- **Simultaneous RTS Touch Controls:** Explore the map with the left-thumb **Compass Camera Pad** while tapping or box-selecting settlers on screen at the same time — aligned cleanly to the game HUD in both `FIT 4:3` and `FILL` modes.
+- **Smart Keyboard & Native Dialogs:** Android soft keyboard opens automatically on editable text fields (panning the viewport so the input stays visible), and in-game alerts bridge to native Android dialogs.
+- **Minimal Right-Edge Quick Menu (`‹`):** Auto-hiding drawer for `Display: FIT 4:3 / FILL`, `Touch Pad: ON / OFF`, `Audio: ON / MUTED`, `Menu / Back (ESC)`, and `Exit Game`.
 
-# 2. Lift clean PE -> 8 C11 translation units + Harvard image.bin
-python3 tools/ww_lift.py work/unpacked/Westward_unpacked.exe -o generated
+---
 
-# 3. Build & run headless host verification suite
-cmake -B build -G Ninja -DCMAKE_C_COMPILER=clang -DWW_ASSETS=/path/to/Westward
-cmake --build build -j"$(nproc)"
-ctest --test-dir build --output-on-failure -V
-```
+## Controls
 
-## CI / GitHub Actions
+### Menus & Dialogs
+- **Tap** buttons, town pins, and dialog prompts directly.
+- **Editable Fields:** Soft keyboard opens and closes automatically.
+- **Android Back:** Dismisses keyboard/drawer, sends `ESC` in-game, or confirms exit on the Main Menu.
 
-- [`.github/workflows/ww-host.yml`](.github/workflows/ww-host.yml): Downloads retail archive from the `assets-ww` release, runs de-SecuROM + lift + Clang host build + CTest.
-- [`.github/workflows/build-apk.yml`](.github/workflows/build-apk.yml): Builds, signs, verifies (`apksigner`, `aapt2`, `unzip -t`, `dir_index.txt`), and publishes `westward-arm64.apk` to the `latest-apk` release.
+### Town Gameplay
+- **1-Finger Tap:** Select settlers/buildings, issue move/work/attack commands, or use HUD buttons.
+- **1-Finger Drag:** Draw a group selection box (lasso) around multiple settlers or drag sliders/scrollbars.
+- **Left-Thumb Compass Pad:** Smooth 8-way camera exploration independent of the touch cursor.
+- **Right Action Buttons:** **`R-CLK`** cancels building placement or sends Right-Click; hold **`SHIFT`** to multi-select or issue group orders.
+- **2-Finger Drag / Quick Tap:** Direct map pan (drag) or `Shift + Right-Click` group move (quick tap).
+- **Quick Menu (`‹` on right edge):** Toggle `FIT 4:3 / FILL`, show/hide the on-screen Touch Pad, mute audio, open in-game Menu (`ESC`), or exit.
+
+---
+
+## Download & Install
+
+1. Download **`westward-arm64.apk`** from the [latest release](https://github.com/samperez10/westward-recomp/releases/tag/latest-apk).
+2. Install on any **Android ARM64 (`arm64-v8a`)** device (Android 8.0+).
+3. Launch and play — no extra files or emulators required.
+
+---
+
+## Legal / Assets Notice
+
+This repository contains **zero** copyrighted retail game files (`*.exe`, `*.dll`, `*.data`, `*.zdata`). Building from source requires your own legally owned Windows copy of Westward v1.03 Encore.
