@@ -38,11 +38,11 @@ class WwQuickMenuOverlay(
     private var expanded = false
 
     private val handler = Handler(Looper.getMainLooper())
-    private val tabView: TextView
-    private val drawerView: LinearLayout
-    private val btnAspect: TextView
-    private val btnPanMode: TextView
-    private val btnMute: TextView
+    private lateinit var tabView: TextView
+    private lateinit var drawerView: LinearLayout
+    private lateinit var btnAspect: TextView
+    private lateinit var btnPanMode: TextView
+    private lateinit var btnMute: TextView
 
     private val fadeTabRunnable = Runnable {
         if (!expanded) tabView.animate().alpha(0.32f).setDuration(350).start()

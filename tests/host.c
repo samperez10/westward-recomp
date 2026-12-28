@@ -159,9 +159,9 @@ static void on_host_present(void* user, const uint32_t* rgba, int w, int h) {
 }
 
 int main(int argc, char** argv) {
-    const char* assets_dir = "/data/data/com.termux/files/home/projects/westward-1/Westward";
-    const char* image_path = "/data/data/com.termux/files/home/projects/westward-recomp/generated/exe/image.bin";
-    const char* save_dir   = "/data/data/com.termux/files/home/projects/westward-recomp/work/saves";
+    const char* assets_dir = ".";
+    const char* image_path = "generated/exe/image.bin";
+    const char* save_dir   = "./ww_saves";
     const char* dump_dir   = NULL;
     uint32_t max_frames = 90;
     bool click_new = false;

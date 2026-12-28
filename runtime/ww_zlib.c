@@ -97,15 +97,20 @@ bool ww_zlib_call(WWProcess* p, const char* dll, const char* sym) {
                     fclose(f);
                     if (dup_fd >= 0) gz = gzdopen(dup_fd, mode);
                 } else {
-                    // Android AAssetManager funopen FILE* -> stage to temp fd via memfd/tmpfile
-                    FILE* tf = tmpfile();
+                    // Android AAssetManager funopen FILE* -> stage into writable save_dir (Android has no /tmp!)
+                    char tpath[512];
+                    snprintf(tpath, sizeof(tpath), "%s/.ww_gz_%d.tmp",
+                             p->save_dir[0] ? p->save_dir : ".", slot);
+                    FILE* tf = fopen(tpath, "w+b");
                     if (tf) {
                         uint8_t buf[16384];
                         size_t n;
                         while ((n = fread(buf, 1, sizeof(buf), f)) > 0) fwrite(buf, 1, n, tf);
+                        fflush(tf);
                         rewind(tf);
                         int dup_fd = dup(fileno(tf));
                         fclose(tf);
+                        unlink(tpath); // Unlinked immediately; open dup_fd stays valid until gzclose!
                         if (dup_fd >= 0) gz = gzdopen(dup_fd, mode);
                     }
                     fclose(f);

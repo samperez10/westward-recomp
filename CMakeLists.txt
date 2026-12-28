@@ -76,8 +76,8 @@ else()
 
     if(WW_ASSETS)
         add_test(NAME ww_boot_and_render
-            COMMAND westward_host --assets "${WW_ASSETS}" --image "${WW_GEN_DIR}/exe/image.bin" --frames 1950)
+            COMMAND westward_host --assets "${WW_ASSETS}" --image "${WW_GEN_DIR}/exe/image.bin" --save "${CMAKE_BINARY_DIR}/test_saves" --frames 1950)
         add_test(NAME ww_gameplay_click
-            COMMAND westward_host --assets "${WW_ASSETS}" --image "${WW_GEN_DIR}/exe/image.bin" --frames 2650 --click-new)
+            COMMAND westward_host --assets "${WW_ASSETS}" --image "${WW_GEN_DIR}/exe/image.bin" --save "${CMAKE_BINARY_DIR}/test_saves" --frames 2650 --click-new)
     endif()
 endif()
