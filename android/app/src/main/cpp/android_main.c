@@ -23,6 +23,9 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  "WWAndroid", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "WWAndroid", __VA_ARGS__)
 
+// Expected decoded startup surfaces before first non-black frame (calibrated from host CTest: 11)
+#define WW_EXPECTED_BOOT_ASSETS 11
+
 static const char* kVertSrc =
     "attribute vec2 a_pos;\n"
     "attribute vec2 a_uv;\n"
@@ -42,10 +45,12 @@ static const char* kFragSrc =
 
 typedef struct {
     JavaVM* jvm;
+    pthread_mutex_t jni_mu;
     jobject activity_ref;
     jmethodID mid_decode_img;
     jmethodID mid_msgbox;
     jmethodID mid_fatal_err;
+    jmethodID mid_open_help;
 
     AAssetManager* asset_mgr;
     char save_dir[512];
@@ -56,14 +61,19 @@ typedef struct {
     atomic_bool in_messagebox;
     pthread_t game_tid;
     pthread_t gl_tid;
+    bool gl_thread_valid;
+    bool game_thread_valid;
     bool started;
     atomic_bool stop_requested;
     atomic_bool gl_stop;
     atomic_bool paused;
     atomic_bool aspect_fill;
     atomic_bool muted;
+    atomic_bool hw_mouse_active;
     atomic_int ime_inset_px;
-    atomic_int cam_pad_mask;
+    atomic_int cam_pad_dx;
+    atomic_int cam_pad_dy;
+    atomic_int load_stage;
 
     // Triple-buffered 800x600 RGBA8888 frame handoff (game thread -> GL thread)
     pthread_mutex_t frame_mu;
@@ -106,20 +116,34 @@ static void detach_jni(bool did_attach) {
     }
 }
 
+static jobject acquire_activity_local(JNIEnv* env) {
+    jobject local = NULL;
+    pthread_mutex_lock(&g_app.jni_mu);
+    if (g_app.activity_ref) {
+        local = (*env)->NewLocalRef(env, g_app.activity_ref);
+    }
+    pthread_mutex_unlock(&g_app.jni_mu);
+    return local;
+}
+
 // Fallback image decoder wired into ww_gapidraw.c for progressive Adobe JPEGs that stb_image rejects
 static uint32_t* on_android_decode_image(void* user, const uint8_t* data, size_t size, int* out_w, int* out_h) {
     (void)user;
-    if (!g_app.activity_ref || !g_app.mid_decode_img || !data || size == 0) return NULL;
+    if (!g_app.mid_decode_img || !data || size == 0) return NULL;
     bool did_attach = false;
     JNIEnv* env = attach_jni(&did_attach);
     if (!env) return NULL;
 
+    jobject act = acquire_activity_local(env);
+    if (!act) { detach_jni(did_attach); return NULL; }
+
     jbyteArray jbytes = (*env)->NewByteArray(env, (jsize)size);
-    if (!jbytes) { detach_jni(did_attach); return NULL; }
+    if (!jbytes) { (*env)->DeleteLocalRef(env, act); detach_jni(did_attach); return NULL; }
     (*env)->SetByteArrayRegion(env, jbytes, 0, (jsize)size, (const jbyte*)data);
 
-    jintArray jres = (jintArray)(*env)->CallObjectMethod(env, g_app.activity_ref, g_app.mid_decode_img, jbytes);
+    jintArray jres = (jintArray)(*env)->CallObjectMethod(env, act, g_app.mid_decode_img, jbytes);
     (*env)->DeleteLocalRef(env, jbytes);
+    (*env)->DeleteLocalRef(env, act);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
         detach_jni(did_attach);
@@ -163,21 +187,25 @@ static uint32_t* on_android_decode_image(void* user, const uint8_t* data, size_t
 // Native Android AlertDialog bridge for Win32 MessageBoxA
 static int on_android_messagebox(void* user, const char* caption, const char* text, uint32_t flags) {
     (void)user;
-    if (!g_app.activity_ref || !g_app.mid_msgbox) return 1; // IDOK
+    if (!g_app.mid_msgbox) return 1; // IDOK
     bool did_attach = false;
     JNIEnv* env = attach_jni(&did_attach);
     if (!env) return 1;
 
+    jobject act = acquire_activity_local(env);
+    if (!act) { detach_jni(did_attach); return 1; }
+
     atomic_store(&g_app.in_messagebox, true);
     jstring jcap = (*env)->NewStringUTF(env, caption ? caption : "Westward");
     jstring jtxt = (*env)->NewStringUTF(env, text ? text : "");
-    jint rc = (*env)->CallIntMethod(env, g_app.activity_ref, g_app.mid_msgbox, jcap, jtxt, (jint)flags);
+    jint rc = (*env)->CallIntMethod(env, act, g_app.mid_msgbox, jcap, jtxt, (jint)flags);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
         rc = 1;
     }
     (*env)->DeleteLocalRef(env, jcap);
     (*env)->DeleteLocalRef(env, jtxt);
+    (*env)->DeleteLocalRef(env, act);
     atomic_store(&g_app.in_messagebox, false);
     detach_jni(did_attach);
     return (int)rc;
@@ -187,18 +215,41 @@ static int on_android_messagebox(void* user, const char* caption, const char* te
 static void on_android_error(void* user, const char* msg) {
     (void)user;
     LOGE("FATAL TRAP: %s", msg ? msg : "unknown");
-    if (!g_app.activity_ref || !g_app.mid_fatal_err) return;
+    if (!g_app.mid_fatal_err) return;
     bool did_attach = false;
     JNIEnv* env = attach_jni(&did_attach);
     if (!env) return;
 
+    jobject act = acquire_activity_local(env);
+    if (!act) { detach_jni(did_attach); return; }
+
     atomic_store(&g_app.in_messagebox, true);
     jstring jmsg = (*env)->NewStringUTF(env, msg ? msg : "Unknown runtime trap");
-    (*env)->CallVoidMethod(env, g_app.activity_ref, g_app.mid_fatal_err, jmsg);
+    (*env)->CallVoidMethod(env, act, g_app.mid_fatal_err, jmsg);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
     }
     (*env)->DeleteLocalRef(env, jmsg);
+    (*env)->DeleteLocalRef(env, act);
+    detach_jni(did_attach);
+}
+
+// Non-blocking bridge for Main Menu "Help" button -> Western Controls & Help dialog
+static void on_android_open_help(void* user, const char* target) {
+    (void)user; (void)target;
+    if (!g_app.mid_open_help) return;
+    bool did_attach = false;
+    JNIEnv* env = attach_jni(&did_attach);
+    if (!env) return;
+
+    jobject act = acquire_activity_local(env);
+    if (!act) { detach_jni(did_attach); return; }
+
+    (*env)->CallVoidMethod(env, act, g_app.mid_open_help);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
+    (*env)->DeleteLocalRef(env, act);
     detach_jni(did_attach);
 }
 
@@ -266,6 +317,23 @@ static void compute_viewport(int vw, int vh, bool fill, int ime_px, int* ox, int
     *ox = x; *oy = y; *ow = w; *oh = h;
 }
 
+static void gl_teardown_all(EGLDisplay* dpy, EGLContext* ctx, EGLSurface* surf,
+                            GLuint* prog, GLuint* tex, int* tex_w, int* tex_h) {
+    if (*dpy != EGL_NO_DISPLAY) {
+        eglMakeCurrent(*dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (*surf != EGL_NO_SURFACE) eglDestroySurface(*dpy, *surf);
+        if (*ctx != EGL_NO_CONTEXT) eglDestroyContext(*dpy, *ctx);
+        eglTerminate(*dpy);
+    }
+    *dpy = EGL_NO_DISPLAY;
+    *ctx = EGL_NO_CONTEXT;
+    *surf = EGL_NO_SURFACE;
+    *prog = 0;
+    *tex = 0;
+    *tex_w = 0;
+    *tex_h = 0;
+}
+
 static void* gl_thread_main(void* arg) {
     (void)arg;
     EGLDisplay dpy = EGL_NO_DISPLAY;
@@ -276,6 +344,7 @@ static void* gl_thread_main(void* arg) {
     GLuint prog = 0, tex = 0;
     GLint a_pos = -1, a_uv = -1, u_tex = -1;
     int tex_w = 0, tex_h = 0;
+    bool force_rebind = false;
 
     static const GLfloat kQuad[16] = {
         // x,     y,    u,    v
@@ -296,55 +365,67 @@ static void* gl_thread_main(void* arg) {
         }
         pthread_mutex_unlock(&g_app.win_mu);
 
-        if (changed) {
-            if (surf != EGL_NO_SURFACE) {
-                eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-                eglDestroySurface(dpy, surf);
-                surf = EGL_NO_SURFACE;
+        if (changed || (force_rebind && cur_win)) {
+            if (changed) {
+                if (surf != EGL_NO_SURFACE && dpy != EGL_NO_DISPLAY) {
+                    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                    eglDestroySurface(dpy, surf);
+                    surf = EGL_NO_SURFACE;
+                }
+                if (cur_win) {
+                    ANativeWindow_release(cur_win);
+                    cur_win = NULL;
+                }
+                cur_win = next_win;
             }
-            if (cur_win) {
-                ANativeWindow_release(cur_win);
-                cur_win = NULL;
-            }
-            cur_win = next_win;
+            force_rebind = false;
             if (cur_win) {
                 if (dpy == EGL_NO_DISPLAY) {
                     dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-                    eglInitialize(dpy, NULL, NULL);
-                    const EGLint cfg_attr[] = {
-                        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-                        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-                        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
-                        EGL_NONE
-                    };
-                    EGLint n = 0;
-                    eglChooseConfig(dpy, cfg_attr, &cfg, 1, &n);
-                    const EGLint ctx_attr[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
-                    ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx_attr);
+                    if (dpy != EGL_NO_DISPLAY && eglInitialize(dpy, NULL, NULL)) {
+                        const EGLint cfg_attr[] = {
+                            EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+                            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+                            EGL_NONE
+                        };
+                        EGLint n = 0;
+                        eglChooseConfig(dpy, cfg_attr, &cfg, 1, &n);
+                        const EGLint ctx_attr[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+                        ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx_attr);
+                    }
                 }
-                surf = eglCreateWindowSurface(dpy, cfg, cur_win, NULL);
-                if (surf != EGL_NO_SURFACE && eglMakeCurrent(dpy, surf, surf, ctx)) {
-                    eglSwapInterval(dpy, 1);
-                    tex_w = 0; tex_h = 0; // Force full texture upload after surface recreation
-                    if (!prog) {
-                        GLuint vs = compile_shader(GL_VERTEX_SHADER, kVertSrc);
-                        GLuint fs = compile_shader(GL_FRAGMENT_SHADER, kFragSrc);
-                        prog = glCreateProgram();
-                        glAttachShader(prog, vs);
-                        glAttachShader(prog, fs);
-                        glLinkProgram(prog);
-                        glDeleteShader(vs);
-                        glDeleteShader(fs);
-                        a_pos = glGetAttribLocation(prog, "a_pos");
-                        a_uv  = glGetAttribLocation(prog, "a_uv");
-                        u_tex = glGetUniformLocation(prog, "u_tex");
+                if (dpy != EGL_NO_DISPLAY && ctx != EGL_NO_CONTEXT) {
+                    surf = eglCreateWindowSurface(dpy, cfg, cur_win, NULL);
+                    if (surf != EGL_NO_SURFACE && eglMakeCurrent(dpy, surf, surf, ctx)) {
+                        eglSwapInterval(dpy, 1);
+                        tex_w = 0; tex_h = 0; // Force full texture upload after surface recreation
+                        if (!prog) {
+                            GLuint vs = compile_shader(GL_VERTEX_SHADER, kVertSrc);
+                            GLuint fs = compile_shader(GL_FRAGMENT_SHADER, kFragSrc);
+                            prog = glCreateProgram();
+                            glAttachShader(prog, vs);
+                            glAttachShader(prog, fs);
+                            glLinkProgram(prog);
+                            glDeleteShader(vs);
+                            glDeleteShader(fs);
+                            a_pos = glGetAttribLocation(prog, "a_pos");
+                            a_uv  = glGetAttribLocation(prog, "a_uv");
+                            u_tex = glGetUniformLocation(prog, "u_tex");
 
-                        glGenTextures(1, &tex);
-                        glBindTexture(GL_TEXTURE_2D, tex);
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                            glGenTextures(1, &tex);
+                            glBindTexture(GL_TEXTURE_2D, tex);
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                        }
+                    } else {
+                        LOGE("EGL surface/context bind failed (err=0x%x); resetting EGL", eglGetError());
+                        gl_teardown_all(&dpy, &ctx, &surf, &prog, &tex, &tex_w, &tex_h);
+                        force_rebind = true;
+                        usleep(16000);
+                        continue;
                     }
                 }
             }
@@ -374,6 +455,8 @@ static void* gl_thread_main(void* arg) {
         }
         const uint32_t* pixels = g_app.frames[g_app.draw_idx];
         pthread_mutex_unlock(&g_app.frame_mu);
+
+        if (atomic_load(&g_app.gl_stop) || atomic_load(&g_app.paused)) continue;
 
         EGLint vw = 0, vh = 0;
         eglQuerySurface(dpy, surf, EGL_WIDTH, &vw);
@@ -413,15 +496,17 @@ static void* gl_thread_main(void* arg) {
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         }
 
-        eglSwapBuffers(dpy, surf);
+        if (!eglSwapBuffers(dpy, surf)) {
+            EGLint err = eglGetError();
+            if (err == EGL_CONTEXT_LOST || err == EGL_BAD_SURFACE || err == EGL_BAD_NATIVE_WINDOW) {
+                LOGE("eglSwapBuffers failed (err=0x%x); recovering EGL context", err);
+                gl_teardown_all(&dpy, &ctx, &surf, &prog, &tex, &tex_w, &tex_h);
+                if (err == EGL_CONTEXT_LOST) force_rebind = true;
+            }
+        }
     }
 
-    if (dpy != EGL_NO_DISPLAY) {
-        eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        if (surf != EGL_NO_SURFACE) eglDestroySurface(dpy, surf);
-        if (ctx != EGL_NO_CONTEXT) eglDestroyContext(dpy, ctx);
-        eglTerminate(dpy);
-    }
+    gl_teardown_all(&dpy, &ctx, &surf, &prog, &tex, &tex_w, &tex_h);
     if (cur_win) ANativeWindow_release(cur_win);
     return NULL;
 }
@@ -429,6 +514,7 @@ static void* gl_thread_main(void* arg) {
 static void* game_thread_main(void* arg) {
     (void)arg;
     LOGI("Game thread booting Westward...");
+    atomic_store(&g_app.load_stage, 0);
 
     AAsset* img_asset = AAssetManager_open(g_app.asset_mgr, "ww/exe/image.bin", AASSET_MODE_BUFFER);
     if (!img_asset) {
@@ -444,6 +530,7 @@ static void* game_thread_main(void* arg) {
         return NULL;
     }
     AAsset_close(img_asset);
+    atomic_store(&g_app.load_stage, 1);
 
     g_app.arena = (uint8_t*)mmap(NULL, 1ull << 32, PROT_NONE,
                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -459,24 +546,37 @@ static void* game_thread_main(void* arg) {
     if (!ww_process_init(p, g_app.arena, "", g_app.save_dir, g_app.asset_mgr)) {
         LOGE("ww_process_init failed");
         free(img_buf);
+        free(p);
+        g_app.proc = NULL;
+        munmap(g_app.arena, 1ull << 32);
+        g_app.arena = NULL;
         return NULL;
     }
     p->touch_mode = true;
+    p->hw_mouse_active = atomic_load(&g_app.hw_mouse_active);
     p->on_present = on_game_present;
     p->on_error = on_android_error;
     p->on_decode_image = on_android_decode_image;
     p->on_messagebox = on_android_messagebox;
+    p->on_open_help = on_android_open_help;
     p->cb_user = &g_app;
     if (atomic_load(&g_app.muted)) ww_bass_set_muted(p, true);
     if (atomic_load(&g_app.paused)) ww_set_paused(p, true);
-    ww_set_camera_pad(p, (uint8_t)atomic_load(&g_app.cam_pad_mask));
+    ww_set_camera_pad_vec(p, (int16_t)atomic_load(&g_app.cam_pad_dx),
+                          (int16_t)atomic_load(&g_app.cam_pad_dy));
 
     if (!ww_process_load_image(p, img_buf, img_sz)) {
         LOGE("ww_process_load_image failed");
         free(img_buf);
+        ww_process_shutdown(p);
+        free(p);
+        g_app.proc = NULL;
+        munmap(g_app.arena, 1ull << 32);
+        g_app.arena = NULL;
         return NULL;
     }
     free(img_buf);
+    atomic_store(&p->boot_stage, 1);
 
     atomic_store(&g_app.proc_alive, true);
     int rc = ww_process_run(p);
@@ -506,12 +606,72 @@ static bool map_view_to_game(float vx, float vy, int32_t* gx, int32_t* gy) {
     return true;
 }
 
+static void bind_activity_refs(JNIEnv* env, jobject thiz, jobject jassets) {
+    jclass cls = (*env)->GetObjectClass(env, thiz);
+    jmethodID m_decode = (*env)->GetMethodID(env, cls, "decodeImageFallback", "([B)[I");
+    jmethodID m_msgbox = (*env)->GetMethodID(env, cls, "showMessageBox", "(Ljava/lang/String;Ljava/lang/String;I)I");
+    jmethodID m_fatal  = (*env)->GetMethodID(env, cls, "showFatalError", "(Ljava/lang/String;)V");
+    jmethodID m_help   = (*env)->GetMethodID(env, cls, "showControlsHelpDialog", "()V");
+    jobject new_ref = (*env)->NewGlobalRef(env, thiz);
+
+    pthread_mutex_lock(&g_app.jni_mu);
+    if (g_app.activity_ref) {
+        (*env)->DeleteGlobalRef(env, g_app.activity_ref);
+    }
+    g_app.activity_ref = new_ref;
+    g_app.mid_decode_img = m_decode;
+    g_app.mid_msgbox = m_msgbox;
+    g_app.mid_fatal_err = m_fatal;
+    g_app.mid_open_help = m_help;
+    g_app.asset_mgr = AAssetManager_fromJava(env, jassets);
+    pthread_mutex_unlock(&g_app.jni_mu);
+}
+
+static void join_and_reset_threads(void) {
+    if (g_app.gl_thread_valid) {
+        atomic_store(&g_app.gl_stop, true);
+        pthread_cond_broadcast(&g_app.frame_cv);
+        pthread_join(g_app.gl_tid, NULL);
+        g_app.gl_thread_valid = false;
+    }
+    if (g_app.game_thread_valid) {
+        atomic_store(&g_app.stop_requested, true);
+        if (g_app.proc) {
+            ww_set_paused(g_app.proc, false);
+            ww_request_quit(g_app.proc);
+        }
+        pthread_join(g_app.game_tid, NULL);
+        g_app.game_thread_valid = false;
+    }
+    pthread_mutex_lock(&g_app.win_mu);
+    if (g_app.pending_win) {
+        ANativeWindow_release(g_app.pending_win);
+        g_app.pending_win = NULL;
+    }
+    g_app.win_changed = false;
+    pthread_mutex_unlock(&g_app.win_mu);
+
+    pthread_mutex_lock(&g_app.frame_mu);
+    g_app.has_new_frame = false;
+    g_app.frame_w = 0;
+    g_app.frame_h = 0;
+    for (int i = 0; i < 3; i++) {
+        if (g_app.frames[i]) memset(g_app.frames[i], 0, (size_t)WW_SCREEN_W * (size_t)WW_SCREEN_H * 4u);
+    }
+    pthread_mutex_unlock(&g_app.frame_mu);
+
+    atomic_store(&g_app.load_stage, 0);
+    atomic_store(&g_app.in_messagebox, false);
+    g_app.started = false;
+}
+
 // ---- JNI Exports (com.westward.recomp.MainActivity) ----
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     (void)reserved;
     memset(&g_app, 0, sizeof(g_app));
     g_app.jvm = vm;
+    pthread_mutex_init(&g_app.jni_mu, NULL);
     pthread_mutex_init(&g_app.frame_mu, NULL);
     pthread_cond_init(&g_app.frame_cv, NULL);
     pthread_mutex_init(&g_app.win_mu, NULL);
@@ -526,24 +686,58 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
 
 JNIEXPORT void JNICALL
 Java_com_westward_recomp_MainActivity_nativeStart(JNIEnv* env, jobject thiz, jobject jassets, jstring jsave) {
-    if (g_app.started) return;
+    bind_activity_refs(env, thiz, jassets);
+
+    // Case 1: Re-attaching after Activity recreation while game is still alive -> seamless resume!
+    if (g_app.started && atomic_load(&g_app.proc_alive)) {
+        LOGI("Re-attaching new MainActivity to live Westward process");
+        atomic_store(&g_app.paused, false);
+        if (g_app.proc) {
+            g_app.proc->android_asset_mgr = g_app.asset_mgr;
+            ww_set_paused(g_app.proc, false);
+        }
+        pthread_mutex_lock(&g_app.frame_mu);
+        if (g_app.frame_w > 0 && g_app.frame_h > 0) g_app.has_new_frame = true;
+        pthread_cond_broadcast(&g_app.frame_cv);
+        pthread_mutex_unlock(&g_app.frame_mu);
+        return;
+    }
+
+    // Case 2: Previous run finished or was shut down in this cached Linux process -> join & boot fresh!
+    if (g_app.started || g_app.gl_thread_valid || g_app.game_thread_valid) {
+        LOGI("Joining previous Westward threads before clean relaunch");
+        join_and_reset_threads();
+    }
+
     g_app.started = true;
     atomic_store(&g_app.stop_requested, false);
     atomic_store(&g_app.gl_stop, false);
-
-    g_app.activity_ref = (*env)->NewGlobalRef(env, thiz);
-    jclass cls = (*env)->GetObjectClass(env, thiz);
-    g_app.mid_decode_img = (*env)->GetMethodID(env, cls, "decodeImageFallback", "([B)[I");
-    g_app.mid_msgbox     = (*env)->GetMethodID(env, cls, "showMessageBox", "(Ljava/lang/String;Ljava/lang/String;I)I");
-    g_app.mid_fatal_err  = (*env)->GetMethodID(env, cls, "showFatalError", "(Ljava/lang/String;)V");
-    g_app.asset_mgr = AAssetManager_fromJava(env, jassets);
+    atomic_store(&g_app.paused, false);
+    atomic_store(&g_app.load_stage, 0);
 
     const char* sdir = (*env)->GetStringUTFChars(env, jsave, NULL);
     snprintf(g_app.save_dir, sizeof(g_app.save_dir), "%s", sdir ? sdir : "");
     if (sdir) (*env)->ReleaseStringUTFChars(env, jsave, sdir);
 
-    pthread_create(&g_app.gl_tid, NULL, gl_thread_main, NULL);
-    pthread_create(&g_app.game_tid, NULL, game_thread_main, NULL);
+    if (pthread_create(&g_app.gl_tid, NULL, gl_thread_main, NULL) == 0) {
+        g_app.gl_thread_valid = true;
+    }
+    if (pthread_create(&g_app.game_tid, NULL, game_thread_main, NULL) == 0) {
+        g_app.game_thread_valid = true;
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_westward_recomp_MainActivity_nativeDetachActivity(JNIEnv* env, jobject thiz) {
+    (void)thiz;
+    atomic_store(&g_app.paused, true);
+    if (g_app.proc) ww_set_paused(g_app.proc, true);
+    pthread_mutex_lock(&g_app.jni_mu);
+    if (g_app.activity_ref) {
+        (*env)->DeleteGlobalRef(env, g_app.activity_ref);
+        g_app.activity_ref = NULL;
+    }
+    pthread_mutex_unlock(&g_app.jni_mu);
 }
 
 JNIEXPORT void JNICALL
@@ -555,6 +749,7 @@ Java_com_westward_recomp_MainActivity_nativeSetSurface(JNIEnv* env, jobject thiz
     g_app.pending_win = nw;
     g_app.win_changed = true;
     pthread_mutex_unlock(&g_app.win_mu);
+    pthread_cond_broadcast(&g_app.frame_cv);
 }
 
 JNIEXPORT void JNICALL
@@ -564,6 +759,12 @@ Java_com_westward_recomp_MainActivity_nativeSetPaused(JNIEnv* env, jobject thiz,
     atomic_store(&g_app.paused, p);
     if (g_app.proc) {
         ww_set_paused(g_app.proc, p);
+    }
+    if (!p) {
+        pthread_mutex_lock(&g_app.frame_mu);
+        if (g_app.frame_w > 0 && g_app.frame_h > 0) g_app.has_new_frame = true;
+        pthread_cond_broadcast(&g_app.frame_cv);
+        pthread_mutex_unlock(&g_app.frame_mu);
     }
 }
 
@@ -585,6 +786,14 @@ JNIEXPORT void JNICALL
 Java_com_westward_recomp_MainActivity_nativeSetImeInset(JNIEnv* env, jobject thiz, jint px) {
     (void)env; (void)thiz;
     atomic_store(&g_app.ime_inset_px, (int)px);
+}
+
+JNIEXPORT void JNICALL
+Java_com_westward_recomp_MainActivity_nativeSetHwMouse(JNIEnv* env, jobject thiz, jboolean active) {
+    (void)env; (void)thiz;
+    bool a = (active != JNI_FALSE);
+    atomic_store(&g_app.hw_mouse_active, a);
+    if (g_app.proc) ww_set_hw_mouse(g_app.proc, a);
 }
 
 JNIEXPORT void JNICALL
@@ -632,10 +841,37 @@ Java_com_westward_recomp_MainActivity_nativeChar(JNIEnv* env, jobject thiz, jint
 }
 
 JNIEXPORT void JNICALL
-Java_com_westward_recomp_MainActivity_nativeSetCameraPad(JNIEnv* env, jobject thiz, jint mask) {
+Java_com_westward_recomp_MainActivity_nativeSetCameraPadVec(JNIEnv* env, jobject thiz, jint dx, jint dy) {
     (void)env; (void)thiz;
-    atomic_store(&g_app.cam_pad_mask, (int)(mask & 0x0F));
-    if (g_app.proc) ww_set_camera_pad(g_app.proc, (uint8_t)(mask & 0x0F));
+    atomic_store(&g_app.cam_pad_dx, (int)dx);
+    atomic_store(&g_app.cam_pad_dy, (int)dy);
+    if (g_app.proc) ww_set_camera_pad_vec(g_app.proc, (int16_t)dx, (int16_t)dy);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_westward_recomp_MainActivity_nativeGetLoadProgress(JNIEnv* env, jobject thiz) {
+    (void)env; (void)thiz;
+    int stage = atomic_load(&g_app.load_stage);
+    int pct = (stage == 0) ? 5 : 15;
+    WWProcess* p = g_app.proc;
+    if (p && atomic_load(&g_app.proc_alive)) {
+        int ps = atomic_load(&p->boot_stage);
+        if (ps > stage) stage = ps;
+        if (p->first_nonblack_presented || stage >= 5) {
+            stage = 5;
+            pct = 100;
+        } else if (stage == 4) {
+            pct = 95;
+        } else if (stage == 3) {
+            int loaded = atomic_load(&p->boot_assets_loaded);
+            int span = (loaded * 67) / WW_EXPECTED_BOOT_ASSETS;
+            if (span > 67) span = 67;
+            pct = 25 + span;
+        } else if (stage == 2) {
+            pct = 25;
+        }
+    }
+    return (jint)(((stage & 0xFF) << 8) | (pct & 0xFF));
 }
 
 JNIEXPORT jlong JNICALL
@@ -667,7 +903,7 @@ Java_com_westward_recomp_MainActivity_nativeGetStallInfo(JNIEnv* env, jobject th
         }
         snprintf(buf, sizeof(buf),
                  "frame=%llu paused=%d\neax=0x%08x ecx=0x%08x edx=0x%08x\nesp=0x%08x ebp=0x%08x\nstk: %08x %08x %08x %08x %08x %08x\nerr: %s",
-                 (unsigned long long)p->frame_count, p->paused ? 1 : 0,
+                 (unsigned long long)p->frame_count, atomic_load(&p->paused) ? 1 : 0,
                  c->eax, c->ecx, c->edx, esp, c->ebp,
                  s0, s1, s2, s3, s4, s5,
                  p->last_error[0] ? p->last_error : "(none)");
@@ -680,23 +916,28 @@ JNIEXPORT jint JNICALL
 Java_com_westward_recomp_MainActivity_nativeGetUiState(JNIEnv* env, jobject thiz) {
     (void)env; (void)thiz;
     WWProcess* p = g_app.proc;
-    if (!p) return 0;
+    if (!p || !atomic_load(&g_app.proc_alive)) return 0;
     uint32_t flags = 0;
     if (p->ime_visible) flags |= WW_STATE_IME_VISIBLE;
     if (p->ime_numeric) flags |= WW_STATE_IME_NUMERIC;
-    if (p->quit_requested || p->exited) flags |= WW_STATE_QUIT;
+    if (atomic_load(&p->quit_requested) || p->exited) flags |= WW_STATE_QUIT;
     if (p->first_nonblack_presented) flags |= WW_STATE_FIRST_FRAME;
-    bool in_menu = (p->last_menu_frame > 0 && (p->frame_count - p->last_menu_frame) <= 4u);
-    if (!in_menu && p->frame_count > 120) flags |= WW_STATE_IN_GAME;
+    // Exact in-town detection from Camera::Update (0x435950): NEVER shows controls on Encore/Sandlot splash, Main Menu, or World Map!
+    bool in_gameplay = (p->last_gameplay_frame > 0 && (p->frame_count - p->last_gameplay_frame) <= 4u);
+    if (in_gameplay) flags |= WW_STATE_IN_GAME;
     return (jint)flags;
 }
 
 JNIEXPORT void JNICALL
 Java_com_westward_recomp_MainActivity_nativeShutdown(JNIEnv* env, jobject thiz) {
-    (void)env; (void)thiz;
-    if (!g_app.started) return;
-    atomic_store(&g_app.stop_requested, true);
-    atomic_store(&g_app.gl_stop, true);
-    if (g_app.proc) ww_request_quit(g_app.proc);
-    pthread_cond_broadcast(&g_app.frame_cv);
+    (void)thiz;
+    if (!g_app.started && !g_app.gl_thread_valid && !g_app.game_thread_valid) return;
+    LOGI("Shutting down Westward cleanly for restart-safe exit");
+    join_and_reset_threads();
+    pthread_mutex_lock(&g_app.jni_mu);
+    if (g_app.activity_ref) {
+        (*env)->DeleteGlobalRef(env, g_app.activity_ref);
+        g_app.activity_ref = NULL;
+    }
+    pthread_mutex_unlock(&g_app.jni_mu);
 }

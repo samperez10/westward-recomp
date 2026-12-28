@@ -2,6 +2,7 @@
 #define WW_RUNTIME_H
 
 #include "recomp_runtime.h"
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -84,6 +85,7 @@ typedef struct {
 typedef void (*WWPresentCallback)(void* user, const uint32_t* rgba8888, int w, int h);
 typedef void (*WWErrorCallback)(void* user, const char* msg);
 typedef int  (*WWMessageBoxCallback)(void* user, const char* caption, const char* text, uint32_t flags);
+typedef void (*WWHelpCallback)(void* user, const char* target);
 
 typedef struct WWProcess {
     CpuContext cpu; // MUST be first field so (WWProcess*)ctx cast is valid!
@@ -99,7 +101,7 @@ typedef struct WWProcess {
     uint64_t boot_us;
     uint64_t paused_us;
     uint64_t pause_start_us;
-    bool paused;
+    atomic_bool paused;
     bool headless_fast;
 
     // Guest heap (power-of-2 freelist)
@@ -126,7 +128,8 @@ typedef struct WWProcess {
     uint32_t capture_hwnd;
     int32_t mouse_x, mouse_y;
     bool touch_down;         // True while finger active; false parks polled GetCursorPos away from edges
-    bool touch_mode;         // Android touch mode: park idle cursor away from screen edges
+    bool touch_mode;         // Android touch mode: park idle cursor away from edges & hide idle cursor sprite
+    bool hw_mouse_active;    // True when USB/BT mouse hover/click is active (keeps PC cursor always visible)
     uint32_t mouse_buttons;  // MK_LBUTTON=1, MK_RBUTTON=2, MK_SHIFT=4, MK_CONTROL=8
     bool cursor_visible;
     bool shift_down;
@@ -149,15 +152,18 @@ typedef struct WWProcess {
     WWPresentCallback on_present;
     WWErrorCallback on_error;
     WWMessageBoxCallback on_messagebox;
+    WWHelpCallback on_open_help;
     uint32_t* (*on_decode_image)(void* user, const uint8_t* data, size_t size, int* out_w, int* out_h);
     void* cb_user;
 
-    // Lifecycle
-    bool quit_requested;
+    // Lifecycle & boot progress
+    atomic_bool quit_requested;
     bool exited;
     int exit_code;
     jmp_buf exit_jb;
     bool exit_jb_valid;
+    atomic_int boot_stage;         // 0..5 real boot milestone
+    atomic_int boot_assets_loaded; // Decoded surface/sample count during startup
 
     // Subsystem opaque states
     void* gapi_state;
@@ -172,13 +178,15 @@ typedef struct WWProcess {
     uint32_t ime_box_va;
     int32_t ime_x, ime_y, ime_w, ime_h;
     uint64_t last_menu_frame;
+    uint64_t last_gameplay_frame;
 
     // Last error message
     char last_error[384];
 
-    // Android virtual camera pad (bit 0=Left, 1=Right, 2=Up, 3=Down)
-    uint8_t cam_pad_mask;
-    bool cam_pad_prev_active;
+    // Android virtual analog camera pad ([-1000..+1000] normalized X/Y)
+    atomic_int cam_pad_dx;
+    atomic_int cam_pad_dy;
+    uint64_t last_cam_pan_us;
 } WWProcess;
 
 // Process lifecycle
@@ -224,6 +232,8 @@ void ww_inject_mouse_wheel(WWProcess* p, int32_t delta, int32_t gx, int32_t gy);
 void ww_inject_key(WWProcess* p, uint32_t vk, bool down);
 void ww_inject_char(WWProcess* p, uint16_t ch);
 void ww_set_camera_pad(WWProcess* p, uint8_t mask);
+void ww_set_camera_pad_vec(WWProcess* p, int16_t dx, int16_t dy);
+void ww_set_hw_mouse(WWProcess* p, bool active);
 void ww_request_quit(WWProcess* p);
 
 // Import handlers by DLL

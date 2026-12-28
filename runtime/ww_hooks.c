@@ -105,6 +105,65 @@ bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) 
         orig(ctx);
         return true;
     }
+    if (va == 0x00435950u) {
+        // Camera::Update() — running ONLY during active town gameplay (never intro logos/menu/world map)
+        p->last_gameplay_frame = p->frame_count;
+        orig(ctx);
+        return true;
+    }
+    if (va == 0x004a5e10u) {
+        // CursorManager::Render() — in Android touch mode, hide only the stale idle cursor sprite
+        // ([this+0]) when no finger is touching and no hardware mouse is active. Ground click rings
+        // ([this+0x0c]), building blueprints, unit highlights, and active drag cursors stay 100% intact!
+        uint32_t cm_va = ctx->ecx;
+        if (p->touch_mode && !p->touch_down && !p->hw_mouse_active &&
+            cm_va >= 0x00400000u && cm_va < WW_HEAP_LIMIT) {
+            uint32_t saved_cursor = mem_rd32(ctx->mem, cm_va);
+            mem_wr32(ctx->mem, cm_va, 0u);
+            orig(ctx);
+            mem_wr32(ctx->mem, cm_va, saved_cursor);
+            return true;
+        }
+        orig(ctx);
+        return true;
+    }
+    if (va == 0x0049f940u) {
+        // UIText::SetText(const WString&) — append " - xnote12" to Main Menu lower-left versiontext
+        if (mem_rd32(ctx->mem, ctx->esp) == 0x004056d7u) {
+            uint32_t ws_va = mem_rd32(ctx->mem, ctx->esp + 4u);
+            if (ws_va >= 0x00400000u && ws_va < WW_HEAP_LIMIT) {
+                uint32_t old_len = mem_rd32(ctx->mem, ws_va);
+                uint32_t old_buf = mem_rd32(ctx->mem, ws_va + 4u);
+                static const char kSuffix[] = " - xnote12";
+                const uint32_t suf_len = (uint32_t)(sizeof(kSuffix) - 1);
+                if (old_len <= 128u && old_buf >= 0x00400000u && old_buf < WW_HEAP_LIMIT) {
+                    uint32_t new_len = old_len + suf_len;
+                    uint32_t new_ws  = ww_heap_alloc(p, 8u, false);
+                    uint32_t new_buf = ww_heap_alloc(p, (new_len + 1u) * 2u, false);
+                    if (new_ws && new_buf) {
+                        for (uint32_t i = 0; i < old_len; i++) {
+                            mem_wr16(ctx->mem, new_buf + i * 2u, mem_rd16(ctx->mem, old_buf + i * 2u));
+                        }
+                        for (uint32_t i = 0; i < suf_len; i++) {
+                            mem_wr16(ctx->mem, new_buf + (old_len + i) * 2u, (uint16_t)(uint8_t)kSuffix[i]);
+                        }
+                        mem_wr16(ctx->mem, new_buf + new_len * 2u, 0u);
+                        mem_wr32(ctx->mem, new_ws + 0u, new_len);
+                        mem_wr32(ctx->mem, new_ws + 4u, new_buf);
+                        mem_wr32(ctx->mem, ctx->esp + 4u, new_ws);
+                        orig(ctx);
+                        ww_heap_free(p, new_buf);
+                        ww_heap_free(p, new_ws);
+                        return true;
+                    }
+                    if (new_buf) ww_heap_free(p, new_buf);
+                    if (new_ws)  ww_heap_free(p, new_ws);
+                }
+            }
+        }
+        orig(ctx);
+        return true;
+    }
     if (va == 0x004bae40u) {
         // CGapiApplication::OnStylusMove(int x, int y) — eliminate 1-frame mouse lag
         // by immediately mirroring [app + 0x88/0x8c] into BoomtownApp's GetMouseX/Y (+0x218/0x21c)

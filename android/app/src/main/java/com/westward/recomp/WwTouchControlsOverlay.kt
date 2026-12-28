@@ -16,37 +16,33 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
  * Western-styled simultaneous RTS touch controls for Westward on Android:
- *  - Bottom-Left: Compass-dial 8-way Camera Pad (drives native [cam+0x84..0x87] scroll flags
- *    completely independently of the touch cursor so you can scout/pan AND tap/lasso-select
- *    settlers simultaneously!).
- *  - Bottom-Right: Compact wooden-plaque action buttons:
- *      - R-CLK (cancel building placement / right-click order)
- *      - SHIFT (hold for multi-select / group orders)
+ *  - Bottom-Left: 360-degree analog Compass Camera Pad (pans [cam+0x30/0x34] directly with
+ *    zero cursor arrow hijacking, completely independent of right-hand drag/lasso/orders!).
+ *  - Bottom-Right: Two compact wooden-plaque action buttons grounded in Westward's RTS controls:
+ *      - ORDER: Tap once to arm (lights gold -> next map tap sends selected settler(s) there
+ *               via native Shift+Right-Click and auto-disarms), OR hold + tap for rapid orders!
+ *      - R-CLK: Quick tap cancels building placement/tools; hold + drag performs right-click drag.
  *
- * Smart HUD alignment:
- *  - In FIT 4:3 mode on widescreen phones, controls nestle inside the left/right black margins
- *    (0% overlap with the 800x600 game screen).
- *  - In FILL mode (or narrow 4:3 displays), controls shift above Westward's bottom wooden HUD
- *    bar (~30% up from bottom) and go translucent when idle so MENU/MAP/TASKS/BUILD/TOOLS and
- *    the in-game Compass are never obstructed.
+ * Shown strictly during active town gameplay (never on intro splash logos, Main Menu, or World Map).
  */
 class WwTouchControlsOverlay(
     context: Context,
-    private val onCameraPad: (Int) -> Unit,
+    private val onCameraPadVec: (Int, Int) -> Unit,
+    private val onOrderModeChanged: (armed: Boolean, held: Boolean) -> Unit,
     private val onRightClickTap: () -> Unit,
-    private val onRightClickHoldChanged: (Boolean) -> Unit,
-    private val onShiftHoldChanged: (Boolean) -> Unit
+    private val onRightClickHoldChanged: (Boolean) -> Unit
 ) : FrameLayout(context) {
 
     private var aspectFill = false
     private val cameraPad: CompassPadView
     private val rightStack: LinearLayout
+    private val btnOrder: OrderActionButton
     private val btnRightClick: WesternActionButton
-    private val btnShift: WesternActionButton
 
     private fun dp(v: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
@@ -59,7 +55,7 @@ class WwTouchControlsOverlay(
         isMotionEventSplittingEnabled = true
         visibility = View.GONE
 
-        cameraPad = CompassPadView(context) { mask -> onCameraPad(mask) }
+        cameraPad = CompassPadView(context) { dx, dy -> onCameraPadVec(dx, dy) }
         addView(cameraPad, LayoutParams(dpInt(104f), dpInt(104f), Gravity.START or Gravity.BOTTOM))
 
         rightStack = LinearLayout(context).apply {
@@ -68,23 +64,19 @@ class WwTouchControlsOverlay(
             isMotionEventSplittingEnabled = true
         }
 
-        btnShift = WesternActionButton(
+        btnOrder = OrderActionButton(
             context = context,
-            label = "SHIFT",
-            iconKind = WesternActionButton.IconKind.GROUP_SHIFT,
-            onHoldChanged = { held -> onShiftHoldChanged(held) },
-            onQuickTap = null
+            onModeChanged = { armed, held -> onOrderModeChanged(armed, held) }
         )
         btnRightClick = WesternActionButton(
             context = context,
             label = "R-CLK",
-            iconKind = WesternActionButton.IconKind.RIGHT_CLICK,
             onHoldChanged = { held -> onRightClickHoldChanged(held) },
             onQuickTap = { onRightClickTap() }
         )
 
         val btnSz = dpInt(54f)
-        rightStack.addView(btnShift, LinearLayout.LayoutParams(btnSz, btnSz).apply {
+        rightStack.addView(btnOrder, LinearLayout.LayoutParams(btnSz, btnSz).apply {
             bottomMargin = dpInt(10f)
         })
         rightStack.addView(btnRightClick, LinearLayout.LayoutParams(btnSz, btnSz))
@@ -99,9 +91,13 @@ class WwTouchControlsOverlay(
         applyAlignedLayout(width, height)
     }
 
+    fun disarmOrderIfOneShot() {
+        btnOrder.disarmIfOneShot()
+    }
+
     fun resetAll() {
         cameraPad.reset()
-        btnShift.reset()
+        btnOrder.reset()
         btnRightClick.reset()
     }
 
@@ -131,7 +127,6 @@ class WwTouchControlsOverlay(
         val rightLp = rightStack.layoutParams as LayoutParams
 
         if (inPillarbox) {
-            // Nestle symmetrically inside the left & right black pillarboxes, aligned with bottom HUD
             val leftCenter = ((sideMarginPx - padSizePx) * 0.5f).toInt().coerceAtLeast(dpInt(8f))
             val rightCenter = ((sideMarginPx - btnSizePx) * 0.5f).toInt().coerceAtLeast(dpInt(8f))
             val hudBaseMargin = dpInt(20f)
@@ -140,8 +135,7 @@ class WwTouchControlsOverlay(
             rightLp.marginEnd = rightCenter
             rightLp.bottomMargin = hudBaseMargin
         } else {
-            // FILL mode (or 4:3 tablet): align cleanly ABOVE Westward's bottom wooden HUD bar (~28% height)
-            // so MENU, MAP, TASKS, COMPASS, BUILD, and TOOLS remain 100% uncovered!
+            // FILL mode (or 4:3 tablet): sit cleanly above Westward's bottom wooden HUD bar
             val aboveHudMargin = (vh * 0.30f).toInt().coerceAtLeast(dpInt(108f))
             padLp.marginStart = dpInt(14f)
             padLp.bottomMargin = aboveHudMargin
@@ -153,7 +147,7 @@ class WwTouchControlsOverlay(
         cameraPad.idleAlpha = idleAlpha
         cameraPad.alpha = idleAlpha
 
-        (btnShift.layoutParams as LinearLayout.LayoutParams).apply {
+        (btnOrder.layoutParams as LinearLayout.LayoutParams).apply {
             width = btnSizePx
             height = btnSizePx
             bottomMargin = dpInt(10f)
@@ -162,8 +156,8 @@ class WwTouchControlsOverlay(
             width = btnSizePx
             height = btnSizePx
         }
-        btnShift.idleAlpha = idleAlpha
-        btnShift.alpha = idleAlpha
+        btnOrder.idleAlpha = idleAlpha
+        btnOrder.refreshAlpha()
         btnRightClick.idleAlpha = idleAlpha
         btnRightClick.alpha = idleAlpha
         rightStack.layoutParams = rightLp
@@ -171,19 +165,21 @@ class WwTouchControlsOverlay(
     }
 
     /**
-     * Frontier-wood & brass compass-rose 8-way camera pad.
-     * Emits bitmask: bit0=Left, bit1=Right, bit2=Up, bit3=Down.
+     * Frontier-wood & brass 360-degree analog compass camera pad.
+     * Emits normalized fixed-point vector (dx, dy) in -1000..+1000.
      */
     private class CompassPadView(
         context: Context,
-        private val onMaskChanged: (Int) -> Unit
+        private val onVecChanged: (Int, Int) -> Unit
     ) : View(context) {
 
         var idleAlpha: Float = 0.85f
         private var activePtrId = MotionEvent.INVALID_POINTER_ID
         private var knobNx = 0f
         private var knobNy = 0f
-        private var lastMask = 0
+        private var lastDx = 0
+        private var lastDy = 0
+        private var litMask = 0
 
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#CC2F1B0D")
@@ -222,10 +218,12 @@ class WwTouchControlsOverlay(
             activePtrId = MotionEvent.INVALID_POINTER_ID
             knobNx = 0f
             knobNy = 0f
+            litMask = 0
             alpha = idleAlpha
-            if (lastMask != 0) {
-                lastMask = 0
-                onMaskChanged(0)
+            if (lastDx != 0 || lastDy != 0) {
+                lastDx = 0
+                lastDy = 0
+                onVecChanged(0, 0)
             }
             invalidate()
         }
@@ -269,19 +267,26 @@ class WwTouchControlsOverlay(
             knobNx = if (dist > 0.5f) ((cos(ang) * clamped) / maxR).toFloat() else 0f
             knobNy = if (dist > 0.5f) ((sin(ang) * clamped) / maxR).toFloat() else 0f
 
-            val dead = 0.20f
+            val dead = 0.16f
+            val norm = (clamped / maxR).coerceIn(0f, 1f)
+            var outDx = 0
+            var outDy = 0
             var mask = 0
-            if (dist / maxR > dead) {
-                // Smooth 8-way octant mapping (360 deg / 8 = 45 deg sectors)
+            if (norm > dead) {
+                val mag = ((norm - dead) / (1f - dead)).coerceIn(0f, 1f)
+                outDx = (cos(ang) * mag * 1000.0).roundToInt().coerceIn(-1000, 1000)
+                outDy = (sin(ang) * mag * 1000.0).roundToInt().coerceIn(-1000, 1000)
                 val deg = Math.toDegrees(ang)
                 if (deg > -157.5 && deg < -22.5) mask = mask or 4   // UP
                 if (deg > 22.5 && deg < 157.5)   mask = mask or 8   // DOWN
                 if (deg > -67.5 && deg < 67.5)   mask = mask or 2   // RIGHT
                 if (deg > 112.5 || deg < -112.5) mask = mask or 1   // LEFT
             }
-            if (mask != lastMask) {
-                lastMask = mask
-                onMaskChanged(mask)
+            litMask = mask
+            if (outDx != lastDx || outDy != lastDy) {
+                lastDx = outDx
+                lastDy = outDy
+                onVecChanged(outDx, outDy)
             }
             invalidate()
         }
@@ -292,21 +297,18 @@ class WwTouchControlsOverlay(
             val r = min(cx, cy) - 4f
             if (r <= 4f) return
 
-            // Outer wooden dial + brass bezel
             canvas.drawCircle(cx, cy, r, bgPaint)
             canvas.drawCircle(cx, cy, r * 0.72f, innerRingPaint)
             canvas.drawCircle(cx, cy, r, borderPaint)
 
-            // 4 cardinal Western compass arrowheads (highlight active directions)
             val tip = r * 0.86f
             val base = r * 0.69f
             val half = r * 0.13f
-            drawTri(canvas, cx, cy - tip, cx - half, cy - base, cx + half, cy - base, (lastMask and 4) != 0)
-            drawTri(canvas, cx, cy + tip, cx - half, cy + base, cx + half, cy + base, (lastMask and 8) != 0)
-            drawTri(canvas, cx - tip, cy, cx - base, cy - half, cx - base, cy + half, (lastMask and 1) != 0)
-            drawTri(canvas, cx + tip, cy, cx + base, cy - half, cx + base, cy + half, (lastMask and 2) != 0)
+            drawTri(canvas, cx, cy - tip, cx - half, cy - base, cx + half, cy - base, (litMask and 4) != 0)
+            drawTri(canvas, cx, cy + tip, cx - half, cy + base, cx + half, cy + base, (litMask and 8) != 0)
+            drawTri(canvas, cx - tip, cy, cx - base, cy - half, cx - base, cy + half, (litMask and 1) != 0)
+            drawTri(canvas, cx + tip, cy, cx + base, cy - half, cx + base, cy + half, (litMask and 2) != 0)
 
-            // Draggable brass-rimmed thumb puck
             val travel = r * 0.56f
             val kx = cx + knobNx * travel
             val ky = cy + knobNy * travel
@@ -329,17 +331,140 @@ class WwTouchControlsOverlay(
     }
 
     /**
-     * Frontier wooden-plaque action button with crisp vector icon matching Westward's HUD.
+     * ORDER button (Westward native Shift + Right-Click remote move order):
+     *  - Quick tap toggles armed (lights gold) -> next map tap orders selected settlers there & auto-disarms.
+     *  - Hold keeps order mode active while held (for rapid multi-tap orders) and clears on release.
+     */
+    private class OrderActionButton(
+        context: Context,
+        private val onModeChanged: (armed: Boolean, held: Boolean) -> Unit
+    ) : View(context) {
+
+        var idleAlpha: Float = 0.85f
+        private var armed = false
+        private var held = false
+        private var downTimeMs = 0L
+        private val rect = RectF()
+
+        private val bgIdle = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#D83B2412")
+            style = Paint.Style.FILL
+        }
+        private val bgActive = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#F09C6720")
+            style = Paint.Style.FILL
+        }
+        private val borderIdle = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#E0C89B54")
+            style = Paint.Style.STROKE
+            strokeWidth = 3.5f
+        }
+        private val borderActive = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#FFFFE082")
+            style = Paint.Style.STROKE
+            strokeWidth = 4.5f
+        }
+        private val iconStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#FFF7E9CE")
+            style = Paint.Style.STROKE
+            strokeWidth = 3.4f
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#FFF7E9CE")
+            textAlign = Paint.Align.CENTER
+            isFakeBoldText = true
+        }
+
+        fun refreshAlpha() {
+            alpha = if (armed || held) 1.0f else idleAlpha
+        }
+
+        fun disarmIfOneShot() {
+            if (armed && !held) {
+                armed = false
+                refreshAlpha()
+                onModeChanged(false, false)
+                invalidate()
+            }
+        }
+
+        fun reset() {
+            if (armed || held) {
+                armed = false
+                held = false
+                refreshAlpha()
+                onModeChanged(false, false)
+                invalidate()
+            }
+        }
+
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    held = true
+                    downTimeMs = ev.eventTime
+                    refreshAlpha()
+                    onModeChanged(armed, true)
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val wasQuick = (ev.eventTime - downTimeMs) <= 260L
+                    held = false
+                    armed = if (wasQuick) !armed else false
+                    refreshAlpha()
+                    onModeChanged(armed, false)
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    held = false
+                    refreshAlpha()
+                    onModeChanged(armed, false)
+                    invalidate()
+                    return true
+                }
+            }
+            return true
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 4f || h <= 4f) return
+            val pad = 3f
+            val radius = w * 0.24f
+            val active = armed || held
+            rect.set(pad, pad, w - pad, h - pad)
+            canvas.drawRoundRect(rect, radius, radius, if (active) bgActive else bgIdle)
+            canvas.drawRoundRect(rect, radius, radius, if (active) borderActive else borderIdle)
+
+            // Crisp Western target-crosshair icon (Send Settlers Here)
+            val cx = w * 0.5f
+            val iy = h * 0.38f
+            val r = w * 0.19f
+            canvas.drawCircle(cx, iy, r * 0.88f, iconStroke)
+            canvas.drawLine(cx, iy - r * 1.25f, cx, iy - r * 0.45f, iconStroke)
+            canvas.drawLine(cx, iy + r * 0.45f, cx, iy + r * 1.25f, iconStroke)
+            canvas.drawLine(cx - r * 1.25f, iy, cx - r * 0.45f, iy, iconStroke)
+            canvas.drawLine(cx + r * 0.45f, iy, cx + r * 1.25f, iy, iconStroke)
+
+            textPaint.textSize = h * 0.19f
+            canvas.drawText("ORDER", cx, h * 0.84f, textPaint)
+        }
+    }
+
+    /**
+     * Frontier wooden-plaque R-CLK / Cancel button matching Westward's HUD.
      */
     private class WesternActionButton(
         context: Context,
         private val label: String,
-        private val iconKind: IconKind,
         private val onHoldChanged: (Boolean) -> Unit,
         private val onQuickTap: (() -> Unit)?
     ) : View(context) {
-
-        enum class IconKind { GROUP_SHIFT, RIGHT_CLICK }
 
         var idleAlpha: Float = 0.85f
         private var pressed = false
@@ -423,20 +548,10 @@ class WwTouchControlsOverlay(
             val cx = w * 0.5f
             val iy = h * 0.38f
             val s = w * 0.19f
-            when (iconKind) {
-                IconKind.GROUP_SHIFT -> {
-                    // Double lasso / group-add boxes
-                    canvas.drawRect(cx - s, iy - s * 0.85f, cx + s * 0.35f, iy + s * 0.45f, iconStroke)
-                    canvas.drawRect(cx - s * 0.35f, iy - s * 0.25f, cx + s, iy + s * 1.0f, iconStroke)
-                }
-                IconKind.RIGHT_CLICK -> {
-                    // Crisp Cancel / Right-Click cross inside circle
-                    canvas.drawCircle(cx, iy, s * 1.05f, iconStroke)
-                    val d = s * 0.48f
-                    canvas.drawLine(cx - d, iy - d, cx + d, iy + d, iconStroke)
-                    canvas.drawLine(cx + d, iy - d, cx - d, iy + d, iconStroke)
-                }
-            }
+            canvas.drawCircle(cx, iy, s * 1.05f, iconStroke)
+            val d = s * 0.48f
+            canvas.drawLine(cx - d, iy - d, cx + d, iy + d, iconStroke)
+            canvas.drawLine(cx + d, iy - d, cx - d, iy + d, iconStroke)
 
             textPaint.textSize = h * 0.20f
             canvas.drawText(label, cx, h * 0.84f, textPaint)

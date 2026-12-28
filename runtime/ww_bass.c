@@ -77,8 +77,8 @@ typedef struct {
     float dist_factor;
     float rolloff;
     float doppler;
-    bool muted;
-    bool paused;
+    atomic_bool muted;
+    atomic_bool paused;
 } WWBassState;
 
 static inline uint32_t arg_u32(CpuContext* c, uint32_t idx) {
@@ -161,7 +161,7 @@ static void bass_audio_callback(ma_device* dev, void* output, const void* input,
     WWBassState* b = (WWBassState*)dev->pUserData;
     int16_t* out = (int16_t*)output;
     memset(out, 0, (size_t)frame_count * 2u * sizeof(int16_t));
-    if (!b || b->muted || b->paused) return;
+    if (!b || atomic_load(&b->muted) || atomic_load(&b->paused)) return;
 
     float mix[4096 * 2];
     if (frame_count > 4096) frame_count = 4096;
@@ -276,23 +276,27 @@ void ww_bass_shutdown(WWProcess* p) {
 void ww_bass_set_paused(WWProcess* p, bool paused) {
     WWBassState* b = (WWBassState*)p->audio_state;
     if (!b) return;
+    if (paused) {
+        // Flip atomic pause flag BEFORE closing audio device so callback immediately outputs silence
+        atomic_store(&b->paused, true);
+    }
     pthread_mutex_lock(&b->device_lock);
-    b->paused = paused;
     if (!b->headless_null && b->bass_initialized) {
         if (paused) {
-            // Cleanly release AAudio/OpenSL stream before Android disconnects it on background
             bass_close_device_locked(b);
         } else {
-            // Re-open fresh playback stream on resume so sound always comes back seamlessly
             bass_open_device_locked(b);
         }
+    }
+    if (!paused) {
+        atomic_store(&b->paused, false);
     }
     pthread_mutex_unlock(&b->device_lock);
 }
 
 void ww_bass_set_muted(WWProcess* p, bool muted) {
     WWBassState* b = (WWBassState*)p->audio_state;
-    if (b) b->muted = muted;
+    if (b) atomic_store(&b->muted, muted);
 }
 
 static uint32_t invoke_bass_fileproc(WWProcess* p, uint32_t proc_va, uint32_t action, uint32_t p1, uint32_t p2, uint32_t user) {
@@ -323,7 +327,7 @@ bool ww_bass_call(WWProcess* p, const char* dll, const char* sym) {
         // BASS_Init(device, freq, flags, win, clsid) — 5 args
         pthread_mutex_lock(&b->device_lock);
         b->bass_initialized = true;
-        if (!b->paused && !p->headless_fast) {
+        if (!atomic_load(&b->paused) && !p->headless_fast) {
             bass_open_device_locked(b);
         }
         pthread_mutex_unlock(&b->device_lock);

@@ -84,8 +84,9 @@ static uint32_t* decode_jpeg_libjpeg(const uint8_t* data, size_t sz, int* out_w,
 #define GD_WAIT         0x486600F0u
 #define GDERR_GENERIC   0x80004005u
 
-// GapiDraw 2.04 BltFast flags (verified directly from Westward sub_3f1d000)
+// GapiDraw 2.04 BltFast flags (verified directly from Westward sub_3f1d000 & sub_4c3360)
 #define GDBLTFAST_KEYSRC          0x00000001u
+#define GDBLTFAST_COLORFILL       0x00000002u
 #define GDBLTFAST_OPACITY         0x00000004u
 #define GDBLTFAST_COLORIZE        0x00000008u
 #define GDBLTFAST_MIRRORLEFTRIGHT 0x00000010u
@@ -97,14 +98,16 @@ static uint32_t* decode_jpeg_libjpeg(const uint8_t* data, size_t sz, int* out_w,
 #define GDALPHABLTFAST_MIRRORLEFTRIGHT 0x00000010u
 #define GDALPHABLTFAST_MIRRORUPDOWN    0x00000020u
 
-// GapiDraw 2.04 Blt flags
-#define GDBLT_KEYSRC          0x00000100u
-#define GDBLT_OPACITY         0x00000400u
+// GapiDraw 2.04 Blt flags (verified directly from Westward sub_49d0b0)
 #define GDBLT_MIRRORLEFTRIGHT 0x00000002u
 #define GDBLT_MIRRORUPDOWN    0x00000004u
+#define GDBLT_KEYSRC          0x00000100u
+#define GDBLT_ROTATIONANGLE   0x00000400u
+#define GDBLT_OPACITY         0x00000800u
 
-// GapiDraw 2.04 FillRect flags
+// GapiDraw 2.04 FillRect & DrawLine/DrawRect flags
 #define GDFILLRECT_OPACITY    0x00000002u
+#define GDLINE_OPACITY        0x00000001u
 
 typedef struct {
     uint8_t slot_state;    // 0 = empty, 1 = live, 2 = tombstone
@@ -326,6 +329,32 @@ static void colorkey_blit_row(uint32_t* dst, const uint32_t* src, int n, uint32_
     }
 }
 
+static void fill_rect_clipped(WWGapiSurface* dst, int l, int t, int r, int b, uint32_t rgba, uint32_t opacity) {
+    if (!dst || !dst->pixels) return;
+    int cl, ct, crb, cbb;
+    get_clip_bounds(dst, &cl, &ct, &crb, &cbb);
+    if (l < cl) l = cl;
+    if (t < ct) t = ct;
+    if (r > crb) r = crb;
+    if (b > cbb) b = cbb;
+    if (l >= r || t >= b) return;
+    int n = r - l;
+    for (int y = t; y < b; y++) {
+        uint32_t* row = dst->pixels + y * dst->width + l;
+        if (opacity >= 255u) {
+            int x = 0;
+#if defined(__aarch64__)
+            uint32x4_t vc = vdupq_n_u32(rgba);
+            for (; x + 4 <= n; x += 4) vst1q_u32(row + x, vc);
+#endif
+            for (; x < n; x++) row[x] = rgba;
+        } else if (opacity > 0u) {
+            for (int x = 0; x < n; x++) row[x] = blend_pixel(row[x], rgba, opacity);
+        }
+    }
+    dst->dirty = true;
+}
+
 static void do_blt_fast(WWGapiSurface* dst, int dx, int dy, WWGapiSurface* src,
                         int sl, int st, int sr, int sb, uint32_t flags, uint32_t opacity) {
     if (!dst || !src || !dst->pixels || !src->pixels) return;
@@ -350,14 +379,20 @@ static void do_blt_fast(WWGapiSurface* dst, int dx, int dy, WWGapiSurface* src,
     int rw = x1 - x0;
     if (rw <= 0 || y0 >= y1) return;
 
-    for (int y = y0; y < y1; y++) {
+    bool self_rev_y = (dst->pixels == src->pixels) && !flip_y && (dy > st);
+    int y_start = self_rev_y ? (y1 - 1) : y0;
+    int y_end   = self_rev_y ? (y0 - 1) : y1;
+    int y_step  = self_rev_y ? -1 : 1;
+
+    for (int y = y_start; y != y_end; y += y_step) {
         int sy = flip_y ? (sb - 1 - y) : (st + y);
         uint32_t* drow = dst->pixels + (dy + y) * dst->width + (dx + x0);
         const uint32_t* sbase = src->pixels + sy * src->width;
         if (!flip_x) {
             const uint32_t* srow = sbase + sl + x0;
             if (!use_ck && opacity >= 255u) {
-                memcpy(drow, srow, (size_t)rw * 4u);
+                if (dst->pixels == src->pixels) memmove(drow, srow, (size_t)rw * 4u);
+                else memcpy(drow, srow, (size_t)rw * 4u);
             } else if (use_ck) {
                 colorkey_blit_row(drow, srow, rw, ck, opacity);
             } else {
@@ -558,6 +593,7 @@ bool ww_gapidraw_call(WWProcess* p, const char* dll, const char* sym) {
         }
         fprintf(stderr, "[WWGapi] OpenDisplay %dx%d (flags=0x%x hwnd=0x%x)\n",
                 g->disp_w, g->disp_h, arg_u32(c, 0), arg_u32(c, 1));
+        if (atomic_load(&p->boot_stage) < 2) atomic_store(&p->boot_stage, 2);
         ret_thiscall(c, 8, GD_OK);
         return true;
     }
@@ -604,11 +640,18 @@ bool ww_gapidraw_call(WWProcess* p, const char* dll, const char* sym) {
             p->frame_count++;
             p->frame_presented = true;
             if (!p->first_nonblack_presented) {
+                if (atomic_load(&p->boot_stage) < 4) atomic_store(&p->boot_stage, 4);
                 uint64_t sum = 0;
                 int total_px = g->disp_w * g->disp_h;
                 for (int i = 0; i < total_px; i += 61) {
                     sum += (p->present_rgba[i] & 0x00FFFFFFu);
-                    if (sum > 4096u) { p->first_nonblack_presented = true; break; }
+                    if (sum > 4096u) {
+                        p->first_nonblack_presented = true;
+                        atomic_store(&p->boot_stage, 5);
+                        fprintf(stderr, "[WWGapi] first non-black frame=%llu boot_assets=%d\n",
+                                (unsigned long long)p->frame_count, atomic_load(&p->boot_assets_loaded));
+                        break;
+                    }
                 }
             }
             if (p->on_present) {
@@ -620,7 +663,7 @@ bool ww_gapidraw_call(WWProcess* p, const char* dll, const char* sym) {
             p->exited = true;
             if (p->exit_jb_valid) longjmp(p->exit_jb, 1);
         }
-        if (p->quit_requested) {
+        if (atomic_load(&p->quit_requested)) {
             p->exit_code = 0;
             p->exited = true;
             if (p->exit_jb_valid) longjmp(p->exit_jb, 1);
@@ -641,7 +684,7 @@ bool ww_gapidraw_call(WWProcess* p, const char* dll, const char* sym) {
         // Freeze simulation cleanly while Android activity is minimized/paused
         if (!p->headless_fast) {
             bool was_paused = false;
-            while (p->paused && !p->quit_requested) {
+            while (atomic_load(&p->paused) && !atomic_load(&p->quit_requested)) {
                 was_paused = true;
                 usleep(16000);
             }
@@ -649,7 +692,7 @@ bool ww_gapidraw_call(WWProcess* p, const char* dll, const char* sym) {
                 g->last_frame_us = ww_now_us(p);
             }
         }
-        if (p->quit_requested) {
+        if (atomic_load(&p->quit_requested)) {
             p->exit_code = 0;
             p->exited = true;
             if (p->exit_jb_valid) longjmp(p->exit_jb, 1);
@@ -762,6 +805,10 @@ bool ww_gapidraw_call(WWProcess* p, const char* dll, const char* sym) {
         }
         if (rgba) stbi_image_free(rgba);
         free(fb_rgba);
+        if (s->pixels && !p->first_nonblack_presented) {
+            atomic_fetch_add(&p->boot_assets_loaded, 1);
+            if (atomic_load(&p->boot_stage) < 3) atomic_store(&p->boot_stage, 3);
+        }
         ret_thiscall(c, 3, s->pixels ? GD_OK : GDERR_GENERIC);
         return true;
     }
@@ -811,15 +858,26 @@ bool ww_gapidraw_call(WWProcess* p, const char* dll, const char* sym) {
         uint32_t fx_va = arg_u32(c, 5);
         WWGapiSurface* dst = find_surface(g, this_va);
         WWGapiSurface* src = find_surface(g, src_va);
-        if (dst && src) {
-            int sl, st, sr, sb;
-            read_rect_or_full(c, sr_va, src->width, src->height, &sl, &st, &sr, &sb);
+        if (dst && dst->pixels) {
+            int sl = 0, st = 0, sr = dst->width, sb = dst->height;
+            if (src) read_rect_or_full(c, sr_va, src->width, src->height, &sl, &st, &sr, &sb);
+            else if (sr_va) read_rect_or_full(c, sr_va, dst->width, dst->height, &sl, &st, &sr, &sb);
             uint32_t opacity = 255u;
             if ((flags & GDBLTFAST_OPACITY) && fx_va) {
-                opacity = mem_rd32(c->mem, fx_va + 4u); // GDBLTFASTFX.dwOpacity at +4 (dwSize at +0)
+                opacity = mem_rd32(c->mem, fx_va + 4u); // GDBLTFASTFX.dwOpacity at +4 (dwFillColor at +0)
                 if (opacity > 255u) opacity = 255u;
             }
-            do_blt_fast(dst, dx, dy, src, sl, st, sr, sb, flags, opacity);
+            if ((flags & GDBLTFAST_COLORFILL) && fx_va) {
+                // Westward sub_4c3360 draws translucent UI highlights, modal dimmers & tile overlays
+                // via BltFast(x, y, dst, {0,0,w,h}, GDBLTFAST_COLORFILL|GDBLTFAST_OPACITY, &fx)!
+                uint32_t fill_rgba = colorref_to_rgba(mem_rd32(c->mem, fx_va + 0u));
+                int bw = sr - sl, bh = sb - st;
+                if (bw > 0 && bh > 0) {
+                    fill_rect_clipped(dst, dx, dy, dx + bw, dy + bh, fill_rgba, opacity);
+                }
+            } else if (src) {
+                do_blt_fast(dst, dx, dy, src, sl, st, sr, sb, flags, opacity);
+            }
         }
         ret_thiscall(c, 6, GD_OK);
         return true;
@@ -865,11 +923,47 @@ bool ww_gapidraw_call(WWProcess* p, const char* dll, const char* sym) {
             int dw = dr - dl, dh = db - dt, sw = sr - sl, sh = sb - st;
             uint32_t opacity = 255u;
             if ((flags & GDBLT_OPACITY) && fx_va) {
-                // GDBLTFX: dwOpacity is at +0 (or +4 depending on rotation); clamp safely
                 opacity = mem_rd32(c->mem, fx_va);
                 if (opacity > 255u) opacity = 255u;
             }
-            if (dw == sw && dh == sh) {
+            if ((flags & GDBLT_ROTATIONANGLE) && fx_va && dw > 0 && dh > 0 && sw > 0 && sh > 0) {
+                // GapiDraw 2.04 GDBLT_ROTATIONANGLE (verified from sub_49d0b0):
+                //   fx+0x08 = nRotationAngle (hundredths of a degree)
+                //   fx+0x10 = ptRotationCenter.x (in dst_rect space; Westward passes 2*hot_x)
+                //   fx+0x14 = ptRotationCenter.y (in dst_rect space; Westward passes 2*hot_y)
+                int32_t angle_100 = (int32_t)mem_rd32(c->mem, fx_va + 8u);
+                int32_t rcx = (int32_t)mem_rd32(c->mem, fx_va + 16u);
+                int32_t rcy = (int32_t)mem_rd32(c->mem, fx_va + 20u);
+                float rad = (float)angle_100 * (3.14159265f / 18000.0f);
+                float ca = cosf(rad), sa = sinf(rad);
+                float anchor_x = (float)(dl + rcx);
+                float anchor_y = (float)(dt + rcy);
+                float src_cx = (float)sl + (float)rcx * ((float)sw / (float)dw);
+                float src_cy = (float)st + (float)rcy * ((float)sh / (float)dh);
+                int cl, ct, cr, cb;
+                get_clip_bounds(dst, &cl, &ct, &cr, &cb);
+                int y0 = dt < ct ? ct : dt;
+                int y1 = db > cb ? cb : db;
+                int x0 = dl < cl ? cl : dl;
+                int x1 = dr > cr ? cr : dr;
+                bool use_ck = ((flags & GDBLT_KEYSRC) != 0) && src->has_colorkey;
+                uint32_t ck = src->colorkey_rgb & 0x00FFFFFFu;
+                for (int y = y0; y < y1; y++) {
+                    float dyf = (float)y - anchor_y;
+                    uint32_t* drow = dst->pixels + y * dst->width;
+                    for (int x = x0; x < x1; x++) {
+                        float dxf = (float)x - anchor_x;
+                        int sx = (int)floorf(src_cx + dxf * ca + dyf * sa + 0.5f);
+                        int sy = (int)floorf(src_cy - dxf * sa + dyf * ca + 0.5f);
+                        if (sx < sl || sx >= sr || sy < st || sy >= sb) continue;
+                        if (sx < 0 || sx >= src->width || sy < 0 || sy >= src->height) continue;
+                        uint32_t sp = src->pixels[sy * src->width + sx];
+                        if (use_ck && (sp & 0x00FFFFFFu) == ck) continue;
+                        drow[x] = (opacity >= 255u) ? (sp | 0xFF000000u) : blend_pixel(drow[x], sp, opacity);
+                    }
+                }
+                dst->dirty = true;
+            } else if (dw == sw && dh == sh) {
                 uint32_t bf = ((flags & GDBLT_KEYSRC) ? GDBLTFAST_KEYSRC : 0u) |
                               ((flags & GDBLT_MIRRORLEFTRIGHT) ? GDBLTFAST_MIRRORLEFTRIGHT : 0u) |
                               ((flags & GDBLT_MIRRORUPDOWN) ? GDBLTFAST_MIRRORUPDOWN : 0u);
@@ -909,34 +1003,14 @@ bool ww_gapidraw_call(WWProcess* p, const char* dll, const char* sym) {
         uint32_t fx_va = arg_u32(c, 3);
         WWGapiSurface* dst = find_surface(g, this_va);
         if (dst && dst->pixels) {
-            int l, t, r, b, cl, ct, crb, cbb;
+            int l, t, r, b;
             read_rect_or_full(c, r_va, dst->width, dst->height, &l, &t, &r, &b);
-            get_clip_bounds(dst, &cl, &ct, &crb, &cbb);
-            if (l < cl) l = cl;
-            if (t < ct) t = ct;
-            if (r > crb) r = crb;
-            if (b > cbb) b = cbb;
-            uint32_t rgba = colorref_to_rgba(cr);
             uint32_t opacity = 255u;
             if ((flags & GDFILLRECT_OPACITY) && fx_va) {
                 opacity = mem_rd32(c->mem, fx_va);
                 if (opacity > 255u) opacity = 255u;
             }
-            for (int y = t; y < b; y++) {
-                uint32_t* row = dst->pixels + y * dst->width + l;
-                int n = r - l;
-                if (opacity >= 255u) {
-                    int x = 0;
-#if defined(__aarch64__)
-                    uint32x4_t vc = vdupq_n_u32(rgba);
-                    for (; x + 4 <= n; x += 4) vst1q_u32(row + x, vc);
-#endif
-                    for (; x < n; x++) row[x] = rgba;
-                } else {
-                    for (int x = 0; x < n; x++) row[x] = blend_pixel(row[x], rgba, opacity);
-                }
-            }
-            dst->dirty = true;
+            fill_rect_clipped(dst, l, t, r, b, colorref_to_rgba(cr), opacity);
         }
         ret_thiscall(c, 4, GD_OK);
         return true;
@@ -944,15 +1018,26 @@ bool ww_gapidraw_call(WWProcess* p, const char* dll, const char* sym) {
     if (!strcmp(sym, "?DrawRect@CGapiSurface@@QAEJPAUtagRECT@@KKPAU_GDLINEFX@@@Z")) {
         uint32_t r_va = arg_u32(c, 0);
         uint32_t cr = arg_u32(c, 1);
+        uint32_t flags = arg_u32(c, 2);
+        uint32_t fx_va = arg_u32(c, 3);
         WWGapiSurface* dst = find_surface(g, this_va);
         if (dst && dst->pixels) {
             int l, t, r, b;
             read_rect_or_full(c, r_va, dst->width, dst->height, &l, &t, &r, &b);
+            uint32_t opacity = 255u;
+            if ((flags & GDLINE_OPACITY) && fx_va) {
+                opacity = mem_rd32(c->mem, fx_va);
+                if (opacity > 255u) opacity = 255u;
+            }
             uint32_t rgba = colorref_to_rgba(cr);
-            draw_line_clipped(dst, l, t, r - 1, t, rgba, 255u);
-            draw_line_clipped(dst, l, b - 1, r - 1, b - 1, rgba, 255u);
-            draw_line_clipped(dst, l, t, l, b - 1, rgba, 255u);
-            draw_line_clipped(dst, r - 1, t, r - 1, b - 1, rgba, 255u);
+            if (l < r && t < b) {
+                draw_line_clipped(dst, l, t, r - 1, t, rgba, opacity);
+                if (b - 1 > t) draw_line_clipped(dst, l, b - 1, r - 1, b - 1, rgba, opacity);
+                if (b - 2 >= t + 1) {
+                    draw_line_clipped(dst, l, t + 1, l, b - 2, rgba, opacity);
+                    if (r - 1 > l) draw_line_clipped(dst, r - 1, t + 1, r - 1, b - 2, rgba, opacity);
+                }
+            }
         }
         ret_thiscall(c, 4, GD_OK);
         return true;
@@ -963,9 +1048,16 @@ bool ww_gapidraw_call(WWProcess* p, const char* dll, const char* sym) {
         int x2 = (int32_t)arg_u32(c, 2);
         int y2 = (int32_t)arg_u32(c, 3);
         uint32_t cr = arg_u32(c, 4);
+        uint32_t flags = arg_u32(c, 5);
+        uint32_t fx_va = arg_u32(c, 6);
         WWGapiSurface* dst = find_surface(g, this_va);
         if (dst && dst->pixels) {
-            draw_line_clipped(dst, x1, y1, x2, y2, colorref_to_rgba(cr), 255u);
+            uint32_t opacity = 255u;
+            if ((flags & GDLINE_OPACITY) && fx_va) {
+                opacity = mem_rd32(c->mem, fx_va);
+                if (opacity > 255u) opacity = 255u;
+            }
+            draw_line_clipped(dst, x1, y1, x2, y2, colorref_to_rgba(cr), opacity);
         }
         ret_thiscall(c, 7, GD_OK);
         return true;

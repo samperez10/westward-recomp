@@ -64,7 +64,7 @@ uint64_t ww_now_us(WWProcess* p) {
     if (p->headless_fast && p->frame_count > 0) {
         return p->frame_count * 16667ull;
     }
-    uint64_t now = p->paused ? p->pause_start_us : monotonic_us();
+    uint64_t now = atomic_load(&p->paused) ? p->pause_start_us : monotonic_us();
     uint64_t rel = (now > p->boot_us + p->paused_us) ? (now - p->boot_us - p->paused_us) : 0;
     return rel;
 }
@@ -74,14 +74,15 @@ uint32_t ww_now_ms(WWProcess* p) {
 }
 
 void ww_set_paused(WWProcess* p, bool paused) {
-    if (p->paused == paused) return;
+    bool prev = atomic_load(&p->paused);
+    if (prev == paused) return;
     if (paused) {
         p->pause_start_us = monotonic_us();
-        p->paused = true;
+        atomic_store(&p->paused, true);
     } else {
         uint64_t dt = monotonic_us() - p->pause_start_us;
         p->paused_us += dt;
-        p->paused = false;
+        atomic_store(&p->paused, false);
     }
     ww_bass_set_paused(p, paused);
 }
@@ -233,28 +234,71 @@ void ww_call_guest_stdcall4(WWProcess* p, uint32_t fn_va, uint32_t a0, uint32_t 
 }
 
 void ww_pump_messages(WWProcess* p) {
-    // Apply Android virtual 8-way camera pad directly into Westward's native Camera scroll
-    // flags ([0x00524378] + 0x84..0x87: left, right, up, down) — 100% independent of cursor!
-    uint8_t pad = p->cam_pad_mask;
-    if (pad != 0 || p->cam_pad_prev_active) {
-        uint32_t cam = mem_rd32(p->cpu.mem, 0x00524378u);
+    // Direct 360-degree analog camera pan for Android Compass Pad:
+    // Updates [cam+0x30/0x34] directly with Westward's exact modal/bounds guards without
+    // writing [cam+0x84..0x87], so sub_435950 NEVER overrides the cursor with scroll arrows!
+    int pad_dx = atomic_load(&p->cam_pad_dx);
+    int pad_dy = atomic_load(&p->cam_pad_dy);
+    uint64_t now_us = ww_now_us(p);
+    if (pad_dx != 0 || pad_dy != 0) {
+        bool in_gameplay = (p->last_gameplay_frame > 0 && (p->frame_count - p->last_gameplay_frame) <= 4u);
+        uint32_t cam = in_gameplay ? mem_rd32(p->cpu.mem, 0x00524378u) : 0u;
         if (cam >= 0x00400000u && cam < WW_HEAP_LIMIT) {
-            mem_wr8(p->cpu.mem, cam + 0x00000084u, (pad & 1u) ? 1u : 0u);
-            mem_wr8(p->cpu.mem, cam + 0x00000085u, (pad & 2u) ? 1u : 0u);
-            mem_wr8(p->cpu.mem, cam + 0x00000086u, (pad & 4u) ? 1u : 0u);
-            mem_wr8(p->cpu.mem, cam + 0x00000087u, (pad & 8u) ? 1u : 0u);
+            uint32_t app_st = mem_rd32(p->cpu.mem, 0x00524384u);
+            uint32_t tut = mem_rd32(p->cpu.mem, 0x0052433cu);
+            bool tut_allow = (tut >= 0x00400000u && tut < WW_HEAP_LIMIT && mem_rd8(p->cpu.mem, tut + 0x1du) != 0);
+            bool modal_blocked = (app_st >= 0x00400000u && app_st < WW_HEAP_LIMIT &&
+                                  mem_rd8(p->cpu.mem, app_st + 0x1adu) != 0 && !tut_allow);
+            uint32_t tile_sz = mem_rd32(p->cpu.mem, cam + 0x0cu);
+            uint32_t tiles_x = mem_rd32(p->cpu.mem, cam + 0x10u);
+            uint32_t tiles_y = mem_rd32(p->cpu.mem, cam + 0x14u);
+            float view_w = mem_rd_f32(p->cpu.mem, cam + 0x38u);
+            float view_h = mem_rd_f32(p->cpu.mem, cam + 0x3cu);
+            if (!modal_blocked && tile_sz > 0u && tiles_x > 0u && tiles_y > 0u && view_w > 0.0f && view_h > 0.0f) {
+                float dt = 0.01667f;
+                if (p->last_cam_pan_us > 0 && now_us > p->last_cam_pan_us) {
+                    dt = (float)(now_us - p->last_cam_pan_us) * 1e-6f;
+                    if (dt < 0.004f) dt = 0.004f;
+                    if (dt > 0.050f) dt = 0.050f;
+                }
+                float speed = mem_rd_f32(p->cpu.mem, cam + 0x40u);
+                if (speed < 60.0f || speed > 3000.0f) speed = 420.0f;
+                if (mem_rd8(p->cpu.mem, cam + 0xccu) != 0) {
+                    mem_wr8(p->cpu.mem, cam + 0xccu, 0u); // Cancel active camera follow
+                }
+                float cx = mem_rd_f32(p->cpu.mem, cam + 0x30u) + ((float)pad_dx * 0.001f) * speed * dt;
+                float cy = mem_rd_f32(p->cpu.mem, cam + 0x34u) + ((float)pad_dy * 0.001f) * speed * dt;
+                float max_x = (float)(tiles_x * tile_sz) - view_w - 1.0f;
+                float max_y = (float)(tiles_y * tile_sz) - view_h - 1.0f;
+                if (max_x < 0.0f) max_x = 0.0f;
+                if (max_y < 0.0f) max_y = 0.0f;
+                if (cx < 0.0f) cx = 0.0f;
+                if (cx > max_x) cx = max_x;
+                if (cy < 0.0f) cy = 0.0f;
+                if (cy > max_y) cy = max_y;
+                mem_wr_f32(p->cpu.mem, cam + 0x30u, cx);
+                mem_wr_f32(p->cpu.mem, cam + 0x34u, cy);
+                mem_wr16(p->cpu.mem, cam + 0x26u, (uint16_t)(int16_t)cx);
+                mem_wr16(p->cpu.mem, cam + 0x28u, (uint16_t)(int16_t)cy);
+                mem_wr8(p->cpu.mem, cam + 0x88u, 1u);
+            }
         }
-        p->cam_pad_prev_active = (pad != 0);
+        p->last_cam_pan_us = now_us;
+    } else {
+        p->last_cam_pan_us = 0;
     }
     if (!p->wndproc_va) return;
     WWWinMsg m;
     int budget = 32;
     while (budget-- > 0 && ww_peek_msg(p, &m, true)) {
         if (m.msg == 0x0012u) { // WM_QUIT
-            p->quit_requested = true;
+            atomic_store(&p->quit_requested, true);
             if (p->app_this_va) mem_wr32(p->cpu.mem, p->app_this_va + 0x24u, 1u);
             break;
         }
+        bool shift_override = false;
+        uint32_t shift_st_va = 0;
+        uint8_t saved_shift_byte = 0;
         if (m.msg == 0x0201u || m.msg == 0x0204u) {
             // Sync BoomtownApp mouse coordinates from lParam AND invalidate UIManager's
             // cached prev_mouse_x (+0x58) so UIPanel::OnMouseMove always hit-tests the
@@ -274,7 +318,22 @@ void ww_pump_messages(WWProcess* p) {
                 mem_wr32(p->cpu.mem, uimgr + 0x00000058u, 0x7FFFFFFFu);
             }
         }
+        // Westward checks [0x524384]+0x98 (set by VK_SHIFT) for Shift+Right-Click move orders
+        // and Shift+Left-Click group-add, NOT wParam MK_SHIFT! Mirror MK_SHIFT cleanly here.
+        if ((m.msg == 0x0201u || m.msg == 0x0202u || m.msg == 0x0204u || m.msg == 0x0205u) &&
+            (m.wparam & 0x04u) != 0) {
+            uint32_t st = mem_rd32(p->cpu.mem, 0x00524384u);
+            if (st >= 0x00400000u && st < WW_HEAP_LIMIT) {
+                shift_st_va = st + 0x98u;
+                saved_shift_byte = mem_rd8(p->cpu.mem, shift_st_va);
+                mem_wr8(p->cpu.mem, shift_st_va, 1u);
+                shift_override = true;
+            }
+        }
         ww_call_guest_stdcall4(p, p->wndproc_va, m.hwnd, m.msg, m.wparam, m.lparam);
+        if (shift_override) {
+            mem_wr8(p->cpu.mem, shift_st_va, p->shift_down ? 1u : saved_shift_byte);
+        }
         // Pace button-down across frame boundaries so a fast touch tap (DOWN + UP
         // within a single 16 ms frame) always executes at least 1 full game frame
         // with the button pressed before delivering the matching UP event!
@@ -336,11 +395,30 @@ void ww_inject_char(WWProcess* p, uint16_t ch) {
 }
 
 void ww_set_camera_pad(WWProcess* p, uint8_t mask) {
-    if (p) p->cam_pad_mask = mask & 0x0Fu;
+    if (!p) return;
+    int dx = ((mask & 2u) ? 1000 : 0) - ((mask & 1u) ? 1000 : 0);
+    int dy = ((mask & 8u) ? 1000 : 0) - ((mask & 4u) ? 1000 : 0);
+    if (dx != 0 && dy != 0) { dx = (dx * 707) / 1000; dy = (dy * 707) / 1000; }
+    atomic_store(&p->cam_pad_dx, dx);
+    atomic_store(&p->cam_pad_dy, dy);
+}
+
+void ww_set_camera_pad_vec(WWProcess* p, int16_t dx, int16_t dy) {
+    if (!p) return;
+    if (dx < -1000) dx = -1000;
+    if (dx >  1000) dx =  1000;
+    if (dy < -1000) dy = -1000;
+    if (dy >  1000) dy =  1000;
+    atomic_store(&p->cam_pad_dx, (int)dx);
+    atomic_store(&p->cam_pad_dy, (int)dy);
+}
+
+void ww_set_hw_mouse(WWProcess* p, bool active) {
+    if (p) p->hw_mouse_active = active;
 }
 
 void ww_request_quit(WWProcess* p) {
-    p->quit_requested = true;
+    atomic_store(&p->quit_requested, true);
     ww_post_msg(p, p->main_hwnd, 0x0012u, 0u, 0u);
 }
 
@@ -959,7 +1037,8 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             if (!nm_va) { ret_stdcall(c, 1, WW_EXE_IMAGE_BASE); return true; }
             char nm[128];
             read_cstr(c, nm_va, nm, sizeof(nm));
-            if (strcasecmp(nm, "KERNEL32.DLL") == 0 || strcasecmp(nm, "kernel32") == 0) ret_stdcall(c, 1, 0x70000000u);
+            if (strcasecmp(nm, "mscoree.dll") == 0 || strcasecmp(nm, "mscoree") == 0) ret_stdcall(c, 1, 0u);
+            else if (strcasecmp(nm, "KERNEL32.DLL") == 0 || strcasecmp(nm, "kernel32") == 0) ret_stdcall(c, 1, 0x70000000u);
             else if (strcasecmp(nm, "USER32.DLL") == 0 || strcasecmp(nm, "user32") == 0) ret_stdcall(c, 1, 0x71000000u);
             else ret_stdcall(c, 1, WW_EXE_IMAGE_BASE);
             return true;
@@ -967,7 +1046,8 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         if (!strcmp(sym, "LoadLibraryA")) {
             char nm[128];
             read_cstr(c, arg_u32(c, 0), nm, sizeof(nm));
-            if (strcasecmp(nm, "KERNEL32.DLL") == 0 || strcasecmp(nm, "kernel32") == 0) ret_stdcall(c, 1, 0x70000000u);
+            if (strcasecmp(nm, "mscoree.dll") == 0 || strcasecmp(nm, "mscoree") == 0) ret_stdcall(c, 1, 0u);
+            else if (strcasecmp(nm, "KERNEL32.DLL") == 0 || strcasecmp(nm, "kernel32") == 0) ret_stdcall(c, 1, 0x70000000u);
             else if (strcasecmp(nm, "USER32.DLL") == 0 || strcasecmp(nm, "user32") == 0) ret_stdcall(c, 1, 0x71000000u);
             else if (strcasecmp(nm, "SHELL32.DLL") == 0 || strcasecmp(nm, "shell32") == 0 ||
                      strcasecmp(nm, "SHFOLDER.DLL") == 0 || strcasecmp(nm, "shfolder") == 0) ret_stdcall(c, 1, 0x73000000u);
@@ -981,10 +1061,12 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             const char* dname = (hmod == 0x71000000u) ? "USER32.dll"
                               : (hmod == 0x73000000u) ? "SHELL32.dll"
                               : "KERNEL32.DLL";
-            // Return 0 for optional modern Vista+ CRT procs like FlsAlloc/EncodePointer/DecodePointer/IsProcessorFeaturePresent
+            // Return 0 for optional CRT / CLR / desktop-station procs
             if (!strcmp(nm, "FlsAlloc") || !strcmp(nm, "FlsGetValue") || !strcmp(nm, "FlsSetValue") ||
                 !strcmp(nm, "FlsFree") || !strcmp(nm, "EncodePointer") || !strcmp(nm, "DecodePointer") ||
-                !strcmp(nm, "InitializeCriticalSectionAndSpinCount") || !strcmp(nm, "IsProcessorFeaturePresent")) {
+                !strcmp(nm, "InitializeCriticalSectionAndSpinCount") || !strcmp(nm, "IsProcessorFeaturePresent") ||
+                !strcmp(nm, "CorExitProcess") || !strcmp(nm, "GetProcessWindowStation") ||
+                !strcmp(nm, "GetUserObjectInformationA")) {
                 ret_stdcall(c, 2, 0u);
                 return true;
             }
@@ -1234,13 +1316,21 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             uint32_t pt_va = arg_u32(c, 0);
             if (pt_va) {
                 int32_t x = p->mouse_x, y = p->mouse_y;
-                // In Android touch mode, park polled cursor away from screen borders on finger-up
-                // to cleanly suppress accidental PC edge-scrolling!
-                if (p->touch_mode && !p->touch_down) {
-                    if (x < 24) x = 24;
-                    if (x > WW_SCREEN_W - 25) x = WW_SCREEN_W - 25;
-                    if (y < 24) y = 24;
-                    if (y > WW_SCREEN_H - 25) y = WW_SCREEN_H - 25;
+                if (p->touch_mode && !p->hw_mouse_active) {
+                    if (!p->touch_down) {
+                        // Park idle cursor away from screen borders on finger-up
+                        // to cleanly suppress accidental PC edge-scrolling!
+                        if (x < 24) x = 24;
+                        if (x > WW_SCREEN_W - 25) x = WW_SCREEN_W - 25;
+                        if (y < 24) y = 24;
+                        if (y > WW_SCREEN_H - 25) y = WW_SCREEN_H - 25;
+                    } else if (p->last_gameplay_frame > 0 && (p->frame_count - p->last_gameplay_frame) <= 4u) {
+                        // HUD-aware vertical edge-scroll bands while dragging/pointing in town:
+                        //   - Top band (y <= 46) sits cleanly below Android's status-bar swipe zone
+                        //   - Bottom band (y = 394..434) sits just above Westward's bottom wooden HUD (y >= 435)
+                        if (y <= 46) y = 2;
+                        else if (y >= 394 && y <= 434) y = WW_SCREEN_H - 2;
+                    }
                 }
                 mem_wr32(c->mem, pt_va + 0u, (uint32_t)x);
                 mem_wr32(c->mem, pt_va + 4u, (uint32_t)y);
@@ -1248,6 +1338,8 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             ret_stdcall(c, 1, 1u);
             return true;
         }
+        if (!strcmp(sym, "GetActiveWindow")) { ret_stdcall(c, 0, p->main_hwnd); return true; }
+        if (!strcmp(sym, "GetLastActivePopup")) { ret_stdcall(c, 1, p->main_hwnd); return true; }
         if (!strcmp(sym, "ScreenToClient")) { ret_stdcall(c, 2, 1u); return true; }
         if (!strcmp(sym, "SetCapture")) {
             uint32_t prev = p->capture_hwnd;
@@ -1343,7 +1435,7 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         if (!strcmp(sym, "MsgWaitForMultipleObjects")) {
             // Cooperative single-thread render loop entry point!
             // CGapiApplication::Run reaches here right after CreateThread + ResumeThread.
-            if (p->render_thread_fn && !p->cooperative_running && !p->quit_requested) {
+            if (p->render_thread_fn && !p->cooperative_running && !atomic_load(&p->quit_requested)) {
                 p->cooperative_running = true;
                 uint32_t fn = p->render_thread_fn;
                 uint32_t arg = p->render_thread_arg;
@@ -1390,8 +1482,29 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             ret_stdcall(c, 5, 0u); // S_OK
             return true;
         }
-        if (!strcmp(sym, "ShellExecuteA")) { ret_stdcall(c, 6, 33u); return true; }
-        if (!strcmp(sym, "ShellExecuteExA")) { ret_stdcall(c, 1, 1u); return true; }
+        if (!strcmp(sym, "ShellExecuteA")) {
+            char file[256], params[256];
+            read_cstr(c, arg_u32(c, 2), file, sizeof(file));
+            read_cstr(c, arg_u32(c, 3), params, sizeof(params));
+            if (p->on_open_help && (strcasestr(file, "help") || strcasestr(params, "help"))) {
+                p->on_open_help(p->cb_user, params[0] ? params : file);
+            }
+            ret_stdcall(c, 6, 33u);
+            return true;
+        }
+        if (!strcmp(sym, "ShellExecuteExA")) {
+            uint32_t sei_va = arg_u32(c, 0);
+            if (sei_va && p->on_open_help) {
+                char file[256], params[256];
+                read_cstr(c, mem_rd32(c->mem, sei_va + 0x10u), file, sizeof(file));
+                read_cstr(c, mem_rd32(c->mem, sei_va + 0x14u), params, sizeof(params));
+                if (strcasestr(file, "help") || strcasestr(params, "help")) {
+                    p->on_open_help(p->cb_user, params[0] ? params : file);
+                }
+            }
+            ret_stdcall(c, 1, 1u);
+            return true;
+        }
     }
 
     // ======== SHLWAPI.dll ========
