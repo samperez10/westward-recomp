@@ -200,8 +200,9 @@ bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) 
         orig(ctx);
         return true;
     }
-    if (va == 0x00435950u) {
-        // Camera::Update() — running ONLY during active town gameplay (never intro logos/menu/world map)
+    if (va == 0x0043aa90u) {
+        // TownMap::Update(dt) — runs on EVERY rendered town frame (including paused dt == 0 dialogs
+        // so touch controls never flicker between conversation pages; never runs on splash/menu/world map)
         p->last_gameplay_frame = p->frame_count;
         orig(ctx);
         return true;

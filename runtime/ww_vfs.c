@@ -38,9 +38,13 @@ static void str_to_lower(const char* src, char* dst, size_t cap) {
 }
 
 typedef struct {
-    uint8_t* buf;
+    const uint8_t* buf;
     size_t size;
     size_t pos;
+    bool owns_buf;
+#ifdef WW_ANDROID_APP
+    AAsset* owned_asset;
+#endif
 } WWMemCookie;
 
 #if defined(__ANDROID__) || defined(__BIONIC__)
@@ -67,17 +71,40 @@ static fpos_t mem_seek_fn(void* cookie, fpos_t off, int whence) {
 }
 static int mem_close_fn(void* cookie) {
     WWMemCookie* mc = (WWMemCookie*)cookie;
-    free(mc->buf);
+#ifdef WW_ANDROID_APP
+    if (mc->owned_asset) AAsset_close(mc->owned_asset);
+#endif
+    if (mc->owns_buf) free((void*)mc->buf);
     free(mc);
     return 0;
 }
-static FILE* vfs_open_mem_buf(uint8_t* buf, size_t size) {
+static FILE* vfs_open_mem_buf_ex(const uint8_t* buf, size_t size, bool owns_buf
+#ifdef WW_ANDROID_APP
+                                 , AAsset* owned_asset
+#endif
+) {
     WWMemCookie* mc = (WWMemCookie*)calloc(1, sizeof(WWMemCookie));
-    if (!mc) { free(buf); return NULL; }
+    if (!mc) {
+#ifdef WW_ANDROID_APP
+        if (owned_asset) AAsset_close(owned_asset);
+#endif
+        if (owns_buf) free((void*)buf);
+        return NULL;
+    }
     mc->buf = buf;
     mc->size = size;
+    mc->owns_buf = owns_buf;
+#ifdef WW_ANDROID_APP
+    mc->owned_asset = owned_asset;
+#endif
     FILE* f = funopen(mc, mem_read_fn, NULL, mem_seek_fn, mem_close_fn);
-    if (!f) { free(buf); free(mc); }
+    if (!f) {
+#ifdef WW_ANDROID_APP
+        if (owned_asset) AAsset_close(owned_asset);
+#endif
+        if (owns_buf) free((void*)buf);
+        free(mc);
+    }
     return f;
 }
 #else
@@ -105,18 +132,19 @@ static int mem_seek_fn(void* cookie, off64_t* off, int whence) {
 }
 static int mem_close_fn(void* cookie) {
     WWMemCookie* mc = (WWMemCookie*)cookie;
-    free(mc->buf);
+    if (mc->owns_buf) free((void*)mc->buf);
     free(mc);
     return 0;
 }
-static FILE* vfs_open_mem_buf(uint8_t* buf, size_t size) {
+static FILE* vfs_open_mem_buf_ex(const uint8_t* buf, size_t size, bool owns_buf) {
     WWMemCookie* mc = (WWMemCookie*)calloc(1, sizeof(WWMemCookie));
-    if (!mc) { free(buf); return NULL; }
+    if (!mc) { if (owns_buf) free((void*)buf); return NULL; }
     mc->buf = buf;
     mc->size = size;
+    mc->owns_buf = owns_buf;
     cookie_io_functions_t funcs = { mem_read_fn, NULL, mem_seek_fn, mem_close_fn };
     FILE* f = fopencookie(mc, "rb", funcs);
-    if (!f) { free(buf); free(mc); }
+    if (!f) { if (owns_buf) free((void*)buf); free(mc); }
     return f;
 }
 #endif
@@ -128,10 +156,25 @@ typedef struct {
     uint32_t size;
 } WWVfsEntry;
 
+#ifdef WW_ANDROID_APP
+#define WW_ASSET_CACHE_MAX 16
+typedef struct {
+    char path[512];
+    AAsset* asset;
+    const uint8_t* buf;
+    size_t size;
+    bool owns_buf;
+} WWAssetCacheEntry;
+#endif
+
 typedef struct {
     WWVfsEntry* entries;
     size_t count;
     size_t cap;
+#ifdef WW_ANDROID_APP
+    WWAssetCacheEntry cache[WW_ASSET_CACHE_MAX];
+    size_t cache_count;
+#endif
 } WWVfsIndex;
 
 static void vfs_index_add(WWVfsIndex* idx, const char* rel, const char* real_path, bool is_dir, uint32_t size) {
@@ -308,6 +351,13 @@ bool ww_vfs_init(WWProcess* p) {
 void ww_vfs_shutdown(WWProcess* p) {
     WWVfsIndex* idx = (WWVfsIndex*)p->vfs_index;
     if (!idx) return;
+#ifdef WW_ANDROID_APP
+    for (size_t i = 0; i < idx->cache_count; i++) {
+        if (idx->cache[i].asset) AAsset_close(idx->cache[i].asset);
+        else if (idx->cache[i].owns_buf) free((void*)idx->cache[i].buf);
+    }
+    idx->cache_count = 0;
+#endif
     for (size_t i = 0; i < idx->count; i++) {
         free(idx->entries[i].key_lower);
         free(idx->entries[i].real_path);
@@ -364,9 +414,19 @@ FILE* ww_vfs_open_read(WWProcess* p, const char* win_path, size_t* out_size) {
     bool is_save = false;
     if (!vfs_normalize_path(p, win_path, rel, sizeof(rel), &is_save)) return NULL;
 
-    // 1. Always check writable save_dir first (overrides read-only assets if saved)
+    // 1. Look up in indexed read-only game assets first (O(log N) in RAM, 0 syscalls)
+    char low[512];
+    str_to_lower(rel, low, sizeof(low));
+    WWVfsIndex* idx = (WWVfsIndex*)p->vfs_index;
+    const WWVfsEntry* e = vfs_find_entry(idx, low);
+
+    // 2. Check writable save_dir first for user saves & runtime-decompressed packs
+    //    (e.g. Westward_00.data / Westward_02.data), but skip flash opendir scans
+    //    for large >=1MB read-only packs that live directly in assets (Westward_01.data)!
+    bool skip_save = (e && !e->is_dir && e->size >= 1048576u);
     char save_path[1024];
-    if (p->save_dir[0] && rel[0] && vfs_find_in_save_ci(p->save_dir, rel, save_path, sizeof(save_path))) {
+    if (!skip_save && p->save_dir[0] && rel[0] &&
+        vfs_find_in_save_ci(p->save_dir, rel, save_path, sizeof(save_path))) {
         struct stat st;
         if (stat(save_path, &st) == 0 && !S_ISDIR(st.st_mode)) {
             FILE* f = fopen(save_path, "rb");
@@ -377,10 +437,6 @@ FILE* ww_vfs_open_read(WWProcess* p, const char* win_path, size_t* out_size) {
         }
     }
 
-    // 2. Look up in indexed read-only game assets (case-insensitive)
-    char low[512];
-    str_to_lower(rel, low, sizeof(low));
-    const WWVfsEntry* e = vfs_find_entry((const WWVfsIndex*)p->vfs_index, low);
     if (getenv("WW_TRACE_VFS")) {
         fprintf(stderr, "[VFS] open_read('%s') -> rel='%s' %s (sz=%u)\n",
                 win_path, rel, (e && !e->is_dir) ? e->real_path : "NOT_FOUND", e ? e->size : 0u);
@@ -389,15 +445,51 @@ FILE* ww_vfs_open_read(WWProcess* p, const char* win_path, size_t* out_size) {
 
 #ifdef WW_ANDROID_APP
     if (p->android_asset_mgr && strncmp(e->real_path, "ww/", 3) == 0) {
+        // Zero-copy cached AAsset lookup (eliminates 1,854 x 17.7 MB = 32.9 GB copy thrashing!)
+        if (idx) {
+            for (size_t i = 0; i < idx->cache_count; i++) {
+                if (strcmp(idx->cache[i].path, e->real_path) == 0) {
+                    if (out_size) *out_size = idx->cache[i].size;
+                    return vfs_open_mem_buf_ex(idx->cache[i].buf, idx->cache[i].size, false, NULL);
+                }
+            }
+        }
         AAsset* a = AAssetManager_open((AAssetManager*)p->android_asset_mgr, e->real_path, AASSET_MODE_BUFFER);
         if (!a) return NULL;
         size_t sz = (size_t)AAsset_getLength(a);
+        const uint8_t* ptr = sz ? (const uint8_t*)AAsset_getBuffer(a) : NULL;
+        if (ptr) {
+            if (idx && sz >= 65536u && idx->cache_count < WW_ASSET_CACHE_MAX) {
+                WWAssetCacheEntry* ce = &idx->cache[idx->cache_count++];
+                snprintf(ce->path, sizeof(ce->path), "%s", e->real_path);
+                ce->asset = a;
+                ce->buf = ptr;
+                ce->size = sz;
+                ce->owns_buf = false;
+                VFS_LOG("Cached zero-copy AAsset '%s' (%zu bytes)", ce->path, sz);
+                if (out_size) *out_size = sz;
+                return vfs_open_mem_buf_ex(ptr, sz, false, NULL);
+            }
+            if (out_size) *out_size = sz;
+            return vfs_open_mem_buf_ex(ptr, sz, false, a);
+        }
+        // Fallback for any compressed APK asset where AAsset_getBuffer returns NULL
         uint8_t* buf = (uint8_t*)malloc(sz ? sz : 1);
         if (!buf) { AAsset_close(a); return NULL; }
         if (sz) AAsset_read(a, buf, sz);
         AAsset_close(a);
+        if (idx && sz >= 65536u && idx->cache_count < WW_ASSET_CACHE_MAX) {
+            WWAssetCacheEntry* ce = &idx->cache[idx->cache_count++];
+            snprintf(ce->path, sizeof(ce->path), "%s", e->real_path);
+            ce->asset = NULL;
+            ce->buf = buf;
+            ce->size = sz;
+            ce->owns_buf = true;
+            if (out_size) *out_size = sz;
+            return vfs_open_mem_buf_ex(buf, sz, false, NULL);
+        }
         if (out_size) *out_size = sz;
-        return vfs_open_mem_buf(buf, sz);
+        return vfs_open_mem_buf_ex(buf, sz, true, NULL);
     }
 #endif
     FILE* f = fopen(e->real_path, "rb");
