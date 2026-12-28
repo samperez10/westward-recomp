@@ -134,6 +134,7 @@ typedef struct WWProcess {
     bool cursor_visible;
     bool shift_down;
     bool ctrl_down;
+    int  order_shift_frames; // Keeps [0x524384]+0x98 asserted across press & release game ticks
 
     // Win32 message queue
     WWWinMsg msg_q[WW_MSG_QUEUE_CAP];

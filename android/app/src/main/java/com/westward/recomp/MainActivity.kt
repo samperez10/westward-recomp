@@ -101,7 +101,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     //   - Right-side ORDER / R-CLK btns -> Shift+Right-Click Move-Here & Cancel/Right-Click
     //   - 2-finger drag                 -> Bonus direct Right-Mouse camera pan
     //   - 2-finger quick tap            -> Shift + Right-Click (send selected settler(s) here)
-    private enum class GestureMode { IDLE, ONE_FINGER_LMB, ONE_FINGER_RMB, TWO_FINGER_PENDING, TWO_FINGER_PAN }
+    private enum class GestureMode { IDLE, ONE_FINGER_LMB, ONE_FINGER_ORDER, ONE_FINGER_RMB, TWO_FINGER_PENDING, TWO_FINGER_PAN }
     private var gestureMode = GestureMode.IDLE
     private var primaryPtrId = MotionEvent.INVALID_POINTER_ID
     private var lastX = 0f
@@ -523,8 +523,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 lastX = ev.x
                 lastY = ev.y
                 if (orderArmed || orderHeld) {
-                    // ORDER mode -> native Westward Shift + Right-Click remote move order!
-                    gestureMode = GestureMode.ONE_FINGER_RMB
+                    // ORDER mode -> zero-jitter native Westward Shift + Right-Click remote move order!
+                    // Coordinates stay locked at (downX, downY) so sub_44436b sees drag_delta == (0, 0).
+                    gestureMode = GestureMode.ONE_FINGER_ORDER
                     nativeMouseMove(lastX, lastY, true)
                     nativeMouseButton(BTN_RIGHT, true, lastX, lastY, true)
                 } else if (rclickHeld) {
@@ -542,8 +543,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 if (ev.pointerCount == 2) {
                     if (gestureMode == GestureMode.ONE_FINGER_LMB) {
                         nativeMouseButton(BTN_LEFT, false, lastX, lastY, false)
+                    } else if (gestureMode == GestureMode.ONE_FINGER_ORDER) {
+                        nativeMouseButton(BTN_RIGHT, false, lastX, lastY, true)
                     } else if (gestureMode == GestureMode.ONE_FINGER_RMB) {
-                        nativeMouseButton(BTN_RIGHT, false, lastX, lastY, orderArmed || orderHeld)
+                        nativeMouseButton(BTN_RIGHT, false, lastX, lastY, false)
                     }
                     val mx = (ev.getX(0) + ev.getX(1)) * 0.5f
                     val my = (ev.getY(0) + ev.getY(1)) * 0.5f
@@ -566,6 +569,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             lastY = ev.getY(idx)
                             nativeMouseMove(lastX, lastY, true)
                         }
+                    }
+                    GestureMode.ONE_FINGER_ORDER -> {
+                        // Lock (downX, downY) so touch micro-jitter never breaks sub_44436b's zero-delta check
                     }
                     GestureMode.TWO_FINGER_PENDING -> {
                         if (ev.pointerCount >= 2) {
@@ -612,7 +618,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                val wasOrderTap = (gestureMode == GestureMode.ONE_FINGER_RMB && (orderArmed || orderHeld))
+                val wasOrderTap = (gestureMode == GestureMode.ONE_FINGER_ORDER)
                 releaseAllGestures()
                 if (wasOrderTap) touchControls.disarmOrderIfOneShot()
             }
@@ -643,8 +649,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun releaseAllGestures() {
         when (gestureMode) {
             GestureMode.ONE_FINGER_LMB -> nativeMouseButton(BTN_LEFT, false, lastX, lastY, false)
+            GestureMode.ONE_FINGER_ORDER ->
+                nativeMouseButton(BTN_RIGHT, false, lastX, lastY, true)
             GestureMode.ONE_FINGER_RMB ->
-                nativeMouseButton(BTN_RIGHT, false, lastX, lastY, orderArmed || orderHeld)
+                nativeMouseButton(BTN_RIGHT, false, lastX, lastY, false)
             GestureMode.TWO_FINGER_PAN ->
                 nativeMouseButton(BTN_RIGHT, false, lastX, lastY, false)
             else -> {}

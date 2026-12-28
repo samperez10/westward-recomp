@@ -287,6 +287,15 @@ void ww_pump_messages(WWProcess* p) {
     } else {
         p->last_cam_pan_us = 0;
     }
+    if (p->order_shift_frames > 0) {
+        p->order_shift_frames--;
+        if (p->order_shift_frames == 0) {
+            uint32_t st = mem_rd32(p->cpu.mem, 0x00524384u);
+            if (st >= 0x00400000u && st < WW_HEAP_LIMIT) {
+                mem_wr8(p->cpu.mem, st + 0x98u, p->shift_down ? 1u : 0u);
+            }
+        }
+    }
     if (!p->wndproc_va) return;
     WWWinMsg m;
     int budget = 32;
@@ -296,9 +305,6 @@ void ww_pump_messages(WWProcess* p) {
             if (p->app_this_va) mem_wr32(p->cpu.mem, p->app_this_va + 0x24u, 1u);
             break;
         }
-        bool shift_override = false;
-        uint32_t shift_st_va = 0;
-        uint8_t saved_shift_byte = 0;
         if (m.msg == 0x0201u || m.msg == 0x0204u) {
             // Sync BoomtownApp mouse coordinates from lParam AND invalidate UIManager's
             // cached prev_mouse_x (+0x58) so UIPanel::OnMouseMove always hit-tests the
@@ -318,22 +324,18 @@ void ww_pump_messages(WWProcess* p) {
                 mem_wr32(p->cpu.mem, uimgr + 0x00000058u, 0x7FFFFFFFu);
             }
         }
-        // Westward checks [0x524384]+0x98 (set by VK_SHIFT) for Shift+Right-Click move orders
-        // and Shift+Left-Click group-add, NOT wParam MK_SHIFT! Mirror MK_SHIFT cleanly here.
+        // Westward evaluates [0x524384]+0x98 (shift_held) later in the game update tick
+        // (sub_44436b), NOT inside WndProc! Keep it asserted for 3 frames so both the
+        // press tick and release tick see Shift held for remote Move-Here orders.
         if ((m.msg == 0x0201u || m.msg == 0x0202u || m.msg == 0x0204u || m.msg == 0x0205u) &&
             (m.wparam & 0x04u) != 0) {
             uint32_t st = mem_rd32(p->cpu.mem, 0x00524384u);
             if (st >= 0x00400000u && st < WW_HEAP_LIMIT) {
-                shift_st_va = st + 0x98u;
-                saved_shift_byte = mem_rd8(p->cpu.mem, shift_st_va);
-                mem_wr8(p->cpu.mem, shift_st_va, 1u);
-                shift_override = true;
+                mem_wr8(p->cpu.mem, st + 0x98u, 1u);
+                p->order_shift_frames = 3;
             }
         }
         ww_call_guest_stdcall4(p, p->wndproc_va, m.hwnd, m.msg, m.wparam, m.lparam);
-        if (shift_override) {
-            mem_wr8(p->cpu.mem, shift_st_va, p->shift_down ? 1u : saved_shift_byte);
-        }
         // Pace button-down across frame boundaries so a fast touch tap (DOWN + UP
         // within a single 16 ms frame) always executes at least 1 full game frame
         // with the button pressed before delivering the matching UP event!
@@ -377,6 +379,7 @@ void ww_inject_mouse_button(WWProcess* p, int btn, bool down, int32_t gx, int32_
         msg = down ? 0x0204u : 0x0205u;
     }
     if (msg) ww_post_msg(p, p->main_hwnd, msg, p->mouse_buttons, pack_lparam_xy(gx, gy));
+    if (!down && !p->shift_down) p->mouse_buttons &= ~0x04u;
 }
 
 void ww_inject_mouse_wheel(WWProcess* p, int32_t delta, int32_t gx, int32_t gy) {
@@ -973,7 +976,15 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
             return true;
         }
         if (!strcmp(sym, "ResumeThread")) { ret_stdcall(c, 1, 1u); return true; }
-        if (!strcmp(sym, "ExitThread")) { ret_stdcall(c, 1, 0u); return true; }
+        if (!strcmp(sym, "ExitThread")) {
+            // Render thread exits cleanly via _endthreadex -> ExitThread(0), followed by noreturn int3!
+            atomic_store(&p->quit_requested, true);
+            p->exited = true;
+            p->exit_code = (int)arg_u32(c, 0);
+            if (p->exit_jb_valid) longjmp(p->exit_jb, 1);
+            ret_stdcall(c, 1, 0u);
+            return true;
+        }
         if (!strcmp(sym, "GetExitCodeProcess")) {
             uint32_t out_va = arg_u32(c, 1);
             if (out_va) mem_wr32(c->mem, out_va, 0u);
@@ -1026,6 +1037,7 @@ bool ww_win32_call(WWProcess* p, const char* dll, const char* sym) {
         }
         if (!strcmp(sym, "ExitProcess") || !strcmp(sym, "TerminateProcess")) {
             uint32_t code = !strcmp(sym, "ExitProcess") ? arg_u32(c, 0) : arg_u32(c, 1);
+            atomic_store(&p->quit_requested, true);
             p->exited = true;
             p->exit_code = (int)code;
             if (p->exit_jb_valid) longjmp(p->exit_jb, 1);
