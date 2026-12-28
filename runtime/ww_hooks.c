@@ -105,5 +105,21 @@ bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) 
         orig(ctx);
         return true;
     }
+    if (va == 0x004bae40u) {
+        // CGapiApplication::OnStylusMove(int x, int y) — eliminate 1-frame mouse lag
+        // by immediately mirroring [app + 0x88/0x8c] into BoomtownApp's GetMouseX/Y (+0x218/0x21c)
+        uint32_t gapi_app = ctx->ecx;
+        orig(ctx);
+        if (gapi_app >= 0x00400000u && gapi_app < WW_HEAP_LIMIT) {
+            uint32_t app = mem_rd32(ctx->mem, gapi_app + 0x000002f8u);
+            if (app >= 0x00400000u && app < WW_HEAP_LIMIT) {
+                uint32_t mx = mem_rd32(ctx->mem, app + 0x00000088u);
+                uint32_t my = mem_rd32(ctx->mem, app + 0x0000008cu);
+                mem_wr32(ctx->mem, app + 0x00000218u, mx);
+                mem_wr32(ctx->mem, app + 0x0000021cu, my);
+            }
+        }
+        return true;
+    }
     return false;
 }

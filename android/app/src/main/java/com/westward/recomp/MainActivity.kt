@@ -5,11 +5,15 @@ import android.content.Context
 import android.content.res.AssetManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -19,6 +23,10 @@ import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
@@ -41,6 +49,12 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         private const val STATE_IME_NUMERIC = 1 shl 1
         private const val STATE_QUIT        = 1 shl 2
         private const val STATE_IN_GAME     = 1 shl 3
+        private const val STATE_FIRST_FRAME = 1 shl 5
+
+        private const val PREFS_NAME = "westward_prefs"
+        private const val PREF_ASPECT_FILL = "aspect_fill"
+        private const val PREF_ONE_FINGER_PAN = "one_finger_pan"
+        private const val PREF_MUTED = "muted"
 
         private const val BTN_LEFT  = 1
         private const val BTN_RIGHT = 2
@@ -51,6 +65,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private lateinit var gameView: GameSurfaceView
     private lateinit var quickMenu: WwQuickMenuOverlay
+    private var splashOverlay: View? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var oneFingerPanMode = false
@@ -77,6 +92,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 finish()
                 return
             }
+            if ((st and STATE_FIRST_FRAME) != 0 && splashOverlay != null) {
+                val sp = splashOverlay
+                splashOverlay = null
+                sp?.animate()?.alpha(0f)?.setDuration(260)?.withEndAction {
+                    sp.visibility = View.GONE
+                }?.start()
+            }
             val wantIme = (st and STATE_IME_VISIBLE) != 0
             val wantNum = (st and STATE_IME_NUMERIC) != 0
             if (wantIme != imeShown || (wantIme && gameView.numericMode != wantNum)) {
@@ -93,6 +115,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val savedAspectFill = prefs.getBoolean(PREF_ASPECT_FILL, false) // Default: FIT 4:3 (non-stretched)
+        val savedOneFingerPan = prefs.getBoolean(PREF_ONE_FINGER_PAN, false)
+        val savedMuted = prefs.getBoolean(PREF_MUTED, false)
+        oneFingerPanMode = savedOneFingerPan
+        nativeSetAspectFill(savedAspectFill)
+        nativeSetMuted(savedMuted)
+
         val root = FrameLayout(this)
         gameView = GameSurfaceView(this).apply {
             holder.addCallback(this@MainActivity)
@@ -107,14 +137,32 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             FrameLayout.LayoutParams.MATCH_PARENT
         ))
 
+        // Instant Western loading splash shown until first non-black game frame presents
+        val splash = buildStartupSplash()
+        splashOverlay = splash
+        root.addView(splash, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+
         quickMenu = WwQuickMenuOverlay(
             context = this,
-            onToggleAspect = { fill -> nativeSetAspectFill(fill) },
+            initialAspectFill = savedAspectFill,
+            initialOneFingerPan = savedOneFingerPan,
+            initialMuted = savedMuted,
+            onToggleAspect = { fill ->
+                prefs.edit().putBoolean(PREF_ASPECT_FILL, fill).apply()
+                nativeSetAspectFill(fill)
+            },
             onToggleOneFingerPan = { pan ->
                 releaseAllGestures()
                 oneFingerPanMode = pan
+                prefs.edit().putBoolean(PREF_ONE_FINGER_PAN, pan).apply()
             },
-            onToggleMute = { muted -> nativeSetMuted(muted) },
+            onToggleMute = { muted ->
+                prefs.edit().putBoolean(PREF_MUTED, muted).apply()
+                nativeSetMuted(muted)
+            },
             onSendEscape = {
                 nativeKey(0x1B, true)
                 nativeKey(0x1B, false)
@@ -162,6 +210,50 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val saveDir = File(filesDir, "saves").apply { mkdirs() }
         nativeStart(assets, saveDir.absolutePath)
         mainHandler.post(uiPollRunnable)
+    }
+
+    private fun buildStartupSplash(): View {
+        val container = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#1D1209"))
+            isClickable = true
+        }
+        val bg = ImageView(this).apply {
+            setImageResource(R.drawable.ic_ww_bg)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            alpha = 0.55f
+        }
+        container.addView(bg, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+        }
+        val dp = resources.displayMetrics.density
+        val logo = ImageView(this).apply {
+            setImageResource(R.drawable.ic_ww_fg)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        col.addView(logo, LinearLayout.LayoutParams((220 * dp).toInt(), (220 * dp).toInt()))
+        val label = TextView(this).apply {
+            text = "Loading Westward..."
+            setTextColor(Color.parseColor("#FFF7E9CE"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, (8 * dp).toInt(), 0, (12 * dp).toInt())
+        }
+        col.addView(label)
+        val spinner = ProgressBar(this).apply {
+            isIndeterminate = true
+        }
+        col.addView(spinner, LinearLayout.LayoutParams((28 * dp).toInt(), (28 * dp).toInt()))
+        container.addView(col, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER
+        ))
+        return container
     }
 
     private fun applyImmersiveMode() {

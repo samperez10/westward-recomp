@@ -550,12 +550,18 @@ bool ww_gapidraw_call(WWProcess* p, const char* dll, const char* sym) {
             memcpy(p->present_rgba, g->backbuf, (size_t)g->disp_w * (size_t)g->disp_h * 4u);
             p->frame_count++;
             p->frame_presented = true;
+            if (!p->first_nonblack_presented) {
+                uint64_t sum = 0;
+                int total_px = g->disp_w * g->disp_h;
+                for (int i = 0; i < total_px; i += 61) {
+                    sum += (p->present_rgba[i] & 0x00FFFFFFu);
+                    if (sum > 4096u) { p->first_nonblack_presented = true; break; }
+                }
+            }
             if (p->on_present) {
                 p->on_present(p->cb_user, p->present_rgba, g->disp_w, g->disp_h);
             }
         }
-        // Pump queued Win32 input/window messages cooperatively once per frame
-        ww_pump_messages(p);
         if (p->max_frames > 0 && p->frame_count >= p->max_frames) {
             p->exit_code = 0;
             p->exited = true;
@@ -579,6 +585,22 @@ bool ww_gapidraw_call(WWProcess* p, const char* dll, const char* sym) {
         return true;
     }
     if (!strcmp(sym, "?WaitForNextFrame@CGapiTimer@@QAEJXZ")) {
+        // Freeze simulation cleanly while Android activity is minimized/paused
+        if (!p->headless_fast) {
+            bool was_paused = false;
+            while (p->paused && !p->quit_requested) {
+                was_paused = true;
+                usleep(16000);
+            }
+            if (was_paused) {
+                g->last_frame_us = ww_now_us(p);
+            }
+        }
+        if (p->quit_requested) {
+            p->exit_code = 0;
+            p->exited = true;
+            if (p->exit_jb_valid) longjmp(p->exit_jb, 1);
+        }
         // Never return GD_WAIT (which makes game spin in Sleep(1)); pace cleanly!
         if (!p->headless_fast && g->target_fps > 0) {
             uint64_t frame_us = 1000000ull / (uint64_t)g->target_fps;

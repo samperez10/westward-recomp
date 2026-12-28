@@ -874,7 +874,9 @@ def main() -> None:
         for slot_rva, _ in groups[d]:
             struct.pack_into("<I", rdata_wwim, slot_rva - RDATA_RVA, IB + slot_rva)
     orig_sections = [
-        (0, len(hdr), bytes(hdr), 0x40000040),
+        # Preserve original Westward.exe PE header at 0x400000..0x401000 so SecuROM header reads
+        # (e.g. `xor ecx, [0x400120]` in sub_40a0b6) produce the exact runtime global pointer!
+        (0, 0x1000, img[0:0x1000], 0x40000040),
         (TEXT_RVA, TEXT_END - TEXT_RVA, img[TEXT_RVA:TEXT_END], 0x60000020),
         (RDATA_RVA, len(rdata_wwim), bytes(rdata_wwim), 0x40000040),
         (DATA_RVA, len(data_sec), bytes(data_sec), 0xC0000040),

@@ -242,7 +242,32 @@ void ww_pump_messages(WWProcess* p) {
             if (p->app_this_va) mem_wr32(p->cpu.mem, p->app_this_va + 0x24u, 1u);
             break;
         }
+        if (m.msg == 0x0201u || m.msg == 0x0204u) {
+            // Sync BoomtownApp mouse coordinates from lParam AND invalidate UIManager's
+            // cached prev_mouse_x (+0x58) so UIPanel::OnMouseMove always hit-tests the
+            // tapped button on this exact frame (even with zero pre-hover or repeated
+            // taps at the exact same pixel!).
+            int32_t mx = (int16_t)(m.lparam & 0xFFFFu);
+            int32_t my = (int16_t)((m.lparam >> 16) & 0xFFFFu);
+            uint32_t app = mem_rd32(p->cpu.mem, 0x00524300u);
+            if (app >= 0x00400000u && app < WW_HEAP_LIMIT) {
+                mem_wr32(p->cpu.mem, app + 0x00000088u, (uint32_t)mx);
+                mem_wr32(p->cpu.mem, app + 0x0000008cu, (uint32_t)my);
+                mem_wr32(p->cpu.mem, app + 0x00000218u, (uint32_t)mx);
+                mem_wr32(p->cpu.mem, app + 0x0000021cu, (uint32_t)my);
+            }
+            uint32_t uimgr = mem_rd32(p->cpu.mem, 0x00524354u);
+            if (uimgr >= 0x00400000u && uimgr < WW_HEAP_LIMIT) {
+                mem_wr32(p->cpu.mem, uimgr + 0x00000058u, 0x7FFFFFFFu);
+            }
+        }
         ww_call_guest_stdcall4(p, p->wndproc_va, m.hwnd, m.msg, m.wparam, m.lparam);
+        // Pace button-down across frame boundaries so a fast touch tap (DOWN + UP
+        // within a single 16 ms frame) always executes at least 1 full game frame
+        // with the button pressed before delivering the matching UP event!
+        if (m.msg == 0x0201u || m.msg == 0x0204u) {
+            break;
+        }
     }
 }
 

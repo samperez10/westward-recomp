@@ -32,6 +32,7 @@ extern "C" {
 #define WW_STATE_QUIT          (1u << 2)
 #define WW_STATE_IN_GAME       (1u << 3)
 #define WW_STATE_EDGE_SCROLL   (1u << 4)
+#define WW_STATE_FIRST_FRAME   (1u << 5)
 
 typedef struct {
     char dll[64];
@@ -141,6 +142,7 @@ typedef struct WWProcess {
     uint32_t render_thread_arg;  // Parameter to render thread
     bool cooperative_running;
     bool frame_presented;
+    bool first_nonblack_presented;
     uint32_t* present_rgba;      // 800x600 RGBA8888 host copy
     uint64_t frame_count;
     uint32_t max_frames;         // Optional host headless limit (0 = unlimited)

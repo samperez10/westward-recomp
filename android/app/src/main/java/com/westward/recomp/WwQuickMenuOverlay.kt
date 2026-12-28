@@ -25,6 +25,9 @@ import android.widget.TextView
  */
 class WwQuickMenuOverlay(
     context: Context,
+    initialAspectFill: Boolean = false,
+    initialOneFingerPan: Boolean = false,
+    initialMuted: Boolean = false,
     private val onToggleAspect: (Boolean) -> Unit,
     private val onToggleOneFingerPan: (Boolean) -> Unit,
     private val onToggleMute: (Boolean) -> Unit,
@@ -32,9 +35,9 @@ class WwQuickMenuOverlay(
     private val onRequestExit: () -> Unit
 ) : FrameLayout(context) {
 
-    private var aspectFill = false
-    private var oneFingerPan = false
-    private var muted = false
+    private var aspectFill = initialAspectFill
+    private var oneFingerPan = initialOneFingerPan
+    private var muted = initialMuted
     private var expanded = false
 
     private val handler = Handler(Looper.getMainLooper())
@@ -107,17 +110,17 @@ class WwQuickMenuOverlay(
         }
         drawerView.addView(header)
 
-        btnAspect = makeItem("Display: FIT 4:3") {
+        btnAspect = makeItem(if (aspectFill) "Display: FILL" else "Display: FIT 4:3") {
             aspectFill = !aspectFill
             btnAspect.text = if (aspectFill) "Display: FILL" else "Display: FIT 4:3"
             onToggleAspect(aspectFill)
         }
-        btnPanMode = makeItem("1-Finger: Drag") {
+        btnPanMode = makeItem(if (oneFingerPan) "1-Finger: Pan" else "1-Finger: Drag") {
             oneFingerPan = !oneFingerPan
             btnPanMode.text = if (oneFingerPan) "1-Finger: Pan" else "1-Finger: Drag"
             onToggleOneFingerPan(oneFingerPan)
         }
-        btnMute = makeItem("Audio: ON") {
+        btnMute = makeItem(if (muted) "Audio: MUTED" else "Audio: ON") {
             muted = !muted
             btnMute.text = if (muted) "Audio: MUTED" else "Audio: ON"
             onToggleMute(muted)

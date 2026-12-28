@@ -110,6 +110,7 @@ typedef struct {
     uint64_t t_last_frame_us;
     uint64_t nonblack_frames;
     bool click_new_game;
+    bool touch_tap_mode;
 } HostCtx;
 
 static uint64_t host_mono_us(void) {
@@ -156,6 +157,45 @@ static void on_host_present(void* user, const uint32_t* rgba, int w, int h) {
         if (f == 2460) ww_inject_mouse_button(hc->proc, 1, true, 400, 365, false);
         if (f == 2465) ww_inject_mouse_button(hc->proc, 1, false, 400, 365, false);
     }
+
+    // Real Android touch-tap simulation: ZERO pre-hover, MOVE + DOWN + UP queued on the SAME frame!
+    if (hc->touch_tap_mode) {
+        if (f == 2000) {
+            // Instant tap on Main Menu "New Game" (400, 318)
+            ww_inject_mouse_move(hc->proc, 400, 318, true);
+            ww_inject_mouse_button(hc->proc, 1, true, 400, 318, false);
+            ww_inject_mouse_button(hc->proc, 1, false, 400, 318, false);
+            ww_inject_mouse_move(hc->proc, 400, 318, false);
+        }
+        if (f == 2150) {
+            // Instant tap on Camp Chippewa (670, 210)
+            ww_inject_mouse_move(hc->proc, 670, 210, true);
+            ww_inject_mouse_button(hc->proc, 1, true, 670, 210, false);
+            ww_inject_mouse_button(hc->proc, 1, false, 670, 210, false);
+            ww_inject_mouse_move(hc->proc, 670, 210, false);
+        }
+        if (f == 2220) {
+            // Instant tap on World Map "New Game" (360, 570)
+            ww_inject_mouse_move(hc->proc, 360, 570, true);
+            ww_inject_mouse_button(hc->proc, 1, true, 360, 570, false);
+            ww_inject_mouse_button(hc->proc, 1, false, 360, 570, false);
+            ww_inject_mouse_move(hc->proc, 360, 570, false);
+        }
+        if (f == 2450) {
+            // Instant tap on Tutorial: Scene 1 "Okay" (400, 365)
+            ww_inject_mouse_move(hc->proc, 400, 365, true);
+            ww_inject_mouse_button(hc->proc, 1, true, 400, 365, false);
+            ww_inject_mouse_button(hc->proc, 1, false, 400, 365, false);
+            ww_inject_mouse_move(hc->proc, 400, 365, false);
+        }
+        if (f == 2550) {
+            // Back-to-back tap at the EXACT SAME PIXEL (400, 365) on Tutorial Teacher "Okay"!
+            ww_inject_mouse_move(hc->proc, 400, 365, true);
+            ww_inject_mouse_button(hc->proc, 1, true, 400, 365, false);
+            ww_inject_mouse_button(hc->proc, 1, false, 400, 365, false);
+            ww_inject_mouse_move(hc->proc, 400, 365, false);
+        }
+    }
 }
 
 int main(int argc, char** argv) {
@@ -165,6 +205,7 @@ int main(int argc, char** argv) {
     const char* dump_dir   = NULL;
     uint32_t max_frames = 90;
     bool click_new = false;
+    bool touch_tap = false;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--assets") && i + 1 < argc) assets_dir = argv[++i];
@@ -173,6 +214,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--dump-png") && i + 1 < argc) dump_dir = argv[++i];
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) max_frames = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--click-new")) click_new = true;
+        else if (!strcmp(argv[i], "--touch-tap")) touch_tap = true;
     }
 
     if (dump_dir) mkdir(dump_dir, 0755);
@@ -213,7 +255,8 @@ int main(int argc, char** argv) {
     }
     free(img_buf);
 
-    HostCtx hc = { proc, dump_dir, 0, 0, 0, click_new };
+    HostCtx hc = { proc, dump_dir, 0, 0, 0, click_new, touch_tap };
+    proc->touch_mode = touch_tap;
     proc->on_present = on_host_present;
     proc->cb_user = &hc;
 

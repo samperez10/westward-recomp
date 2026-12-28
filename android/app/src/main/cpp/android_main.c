@@ -300,6 +300,7 @@ static void* gl_thread_main(void* arg) {
                 surf = eglCreateWindowSurface(dpy, cfg, cur_win, NULL);
                 if (surf != EGL_NO_SURFACE && eglMakeCurrent(dpy, surf, surf, ctx)) {
                     eglSwapInterval(dpy, 1);
+                    tex_w = 0; tex_h = 0; // Force full texture upload after surface recreation
                     if (!prog) {
                         GLuint vs = compile_shader(GL_VERTEX_SHADER, kVertSrc);
                         GLuint fs = compile_shader(GL_FRAGMENT_SHADER, kFragSrc);
@@ -441,6 +442,7 @@ static void* game_thread_main(void* arg) {
     p->on_messagebox = on_android_messagebox;
     p->cb_user = &g_app;
     if (atomic_load(&g_app.muted)) ww_bass_set_muted(p, true);
+    if (atomic_load(&g_app.paused)) ww_set_paused(p, true);
 
     if (!ww_process_load_image(p, img_buf, img_sz)) {
         LOGE("ww_process_load_image failed");
@@ -532,7 +534,6 @@ Java_com_westward_recomp_MainActivity_nativeSetPaused(JNIEnv* env, jobject thiz,
     atomic_store(&g_app.paused, p);
     if (g_app.proc) {
         ww_set_paused(g_app.proc, p);
-        ww_bass_set_paused(g_app.proc, p);
     }
 }
 
@@ -609,6 +610,7 @@ Java_com_westward_recomp_MainActivity_nativeGetUiState(JNIEnv* env, jobject thiz
     if (p->ime_visible) flags |= WW_STATE_IME_VISIBLE;
     if (p->ime_numeric) flags |= WW_STATE_IME_NUMERIC;
     if (p->quit_requested || p->exited) flags |= WW_STATE_QUIT;
+    if (p->first_nonblack_presented) flags |= WW_STATE_FIRST_FRAME;
     bool in_menu = (p->last_menu_frame > 0 && (p->frame_count - p->last_menu_frame) <= 4u);
     if (!in_menu && p->frame_count > 120) flags |= WW_STATE_IN_GAME;
     return (jint)flags;

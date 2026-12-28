@@ -67,8 +67,10 @@ typedef struct {
 typedef struct {
     ma_device device;
     bool device_started;
+    bool bass_initialized;
     bool headless_null;
     pthread_mutex_t lock;
+    pthread_mutex_t device_lock;
     WWBassSample samples[WW_MAX_SAMPLES];
     WWBassVoice voices[WW_MAX_VOICES];
     float listener_pos[3];
@@ -211,11 +213,35 @@ static void bass_audio_callback(ma_device* dev, void* output, const void* input,
     }
 }
 
+static void bass_open_device_locked(WWBassState* b) {
+    if (!b || b->headless_null || b->device_started) return;
+    ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
+    cfg.playback.format = ma_format_s16;
+    cfg.playback.channels = 2;
+    cfg.sampleRate = 44100;
+    cfg.dataCallback = bass_audio_callback;
+    cfg.pUserData = b;
+    if (ma_device_init(NULL, &cfg, &b->device) == MA_SUCCESS) {
+        if (ma_device_start(&b->device) == MA_SUCCESS) {
+            b->device_started = true;
+        } else {
+            ma_device_uninit(&b->device);
+        }
+    }
+}
+
+static void bass_close_device_locked(WWBassState* b) {
+    if (!b || !b->device_started) return;
+    ma_device_uninit(&b->device);
+    b->device_started = false;
+}
+
 void ww_bass_init(WWProcess* p) {
     WWBassState* b = (WWBassState*)calloc(1, sizeof(WWBassState));
     p->audio_state = b;
     if (!b) return;
     pthread_mutex_init(&b->lock, NULL);
+    pthread_mutex_init(&b->device_lock, NULL);
     b->dist_factor = 1.0f;
     b->rolloff = 1.0f;
     b->doppler = 1.0f;
@@ -225,10 +251,10 @@ void ww_bass_init(WWProcess* p) {
 void ww_bass_shutdown(WWProcess* p) {
     WWBassState* b = (WWBassState*)p->audio_state;
     if (!b) return;
-    if (b->device_started) {
-        ma_device_uninit(&b->device);
-        b->device_started = false;
-    }
+    pthread_mutex_lock(&b->device_lock);
+    bass_close_device_locked(b);
+    b->bass_initialized = false;
+    pthread_mutex_unlock(&b->device_lock);
     pthread_mutex_lock(&b->lock);
     for (int i = 0; i < WW_MAX_VOICES; i++) {
         if (b->voices[i].used && b->voices[i].is_stream) free(b->voices[i].stream_pcm);
@@ -238,13 +264,26 @@ void ww_bass_shutdown(WWProcess* p) {
     }
     pthread_mutex_unlock(&b->lock);
     pthread_mutex_destroy(&b->lock);
+    pthread_mutex_destroy(&b->device_lock);
     free(b);
     p->audio_state = NULL;
 }
 
 void ww_bass_set_paused(WWProcess* p, bool paused) {
     WWBassState* b = (WWBassState*)p->audio_state;
-    if (b) b->paused = paused;
+    if (!b) return;
+    pthread_mutex_lock(&b->device_lock);
+    b->paused = paused;
+    if (!b->headless_null && b->bass_initialized) {
+        if (paused) {
+            // Cleanly release AAudio/OpenSL stream before Android disconnects it on background
+            bass_close_device_locked(b);
+        } else {
+            // Re-open fresh playback stream on resume so sound always comes back seamlessly
+            bass_open_device_locked(b);
+        }
+    }
+    pthread_mutex_unlock(&b->device_lock);
 }
 
 void ww_bass_set_muted(WWProcess* p, bool muted) {
@@ -278,27 +317,21 @@ bool ww_bass_call(WWProcess* p, const char* dll, const char* sym) {
 
     if (!strcmp(sym, "BASS_Init")) {
         // BASS_Init(device, freq, flags, win, clsid) — 5 args
-        if (!b->device_started && !p->headless_fast) {
-            ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
-            cfg.playback.format = ma_format_s16;
-            cfg.playback.channels = 2;
-            cfg.sampleRate = 44100;
-            cfg.dataCallback = bass_audio_callback;
-            cfg.pUserData = b;
-            if (ma_device_init(NULL, &cfg, &b->device) == MA_SUCCESS) {
-                ma_device_start(&b->device);
-                b->device_started = true;
-            }
+        pthread_mutex_lock(&b->device_lock);
+        b->bass_initialized = true;
+        if (!b->paused && !p->headless_fast) {
+            bass_open_device_locked(b);
         }
+        pthread_mutex_unlock(&b->device_lock);
         ret_stdcall(c, 5, 1u);
         return true;
     }
 
     if (!strcmp(sym, "BASS_Free")) {
-        if (b->device_started) {
-            ma_device_uninit(&b->device);
-            b->device_started = false;
-        }
+        pthread_mutex_lock(&b->device_lock);
+        bass_close_device_locked(b);
+        b->bass_initialized = false;
+        pthread_mutex_unlock(&b->device_lock);
         ret_stdcall(c, 0, 1u);
         return true;
     }

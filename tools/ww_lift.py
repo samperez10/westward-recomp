@@ -21,6 +21,7 @@ WW_HOOK_VAS: set[int] = {
     0x00499480,  # UIEditBox::SetFocus(bool) — triggers automatic Android IME show/hide
     0x00499B30,  # UIEditBox::~UIEditBox()   — clears IME if focused box is destroyed
     0x004099F0,  # StateMenu::Update()       — tracks whether player is on Main Menu
+    0x004BAE40,  # CGapiApplication::OnStylusMove — syncs BoomtownApp mouse coords immediately
 }
 
 # Known critical seeds (in addition to OEP 0x4CBAB8 + resolved_entries.json + RTTI vtables)

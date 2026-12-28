@@ -79,5 +79,7 @@ else()
             COMMAND westward_host --assets "${WW_ASSETS}" --image "${WW_GEN_DIR}/exe/image.bin" --save "${CMAKE_BINARY_DIR}/test_saves" --frames 1950)
         add_test(NAME ww_gameplay_click
             COMMAND westward_host --assets "${WW_ASSETS}" --image "${WW_GEN_DIR}/exe/image.bin" --save "${CMAKE_BINARY_DIR}/test_saves" --frames 2650 --click-new)
+        add_test(NAME ww_touch_tap
+            COMMAND westward_host --assets "${WW_ASSETS}" --image "${WW_GEN_DIR}/exe/image.bin" --save "${CMAKE_BINARY_DIR}/test_saves" --frames 2700 --touch-tap)
     endif()
 endif()
