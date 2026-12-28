@@ -45,12 +45,15 @@ typedef struct {
     jobject activity_ref;
     jmethodID mid_decode_img;
     jmethodID mid_msgbox;
+    jmethodID mid_fatal_err;
 
     AAssetManager* asset_mgr;
     char save_dir[512];
 
     uint8_t* arena;
     WWProcess* proc;
+    atomic_bool proc_alive;
+    atomic_bool in_messagebox;
     pthread_t game_tid;
     pthread_t gl_tid;
     bool started;
@@ -60,6 +63,7 @@ typedef struct {
     atomic_bool aspect_fill;
     atomic_bool muted;
     atomic_int ime_inset_px;
+    atomic_int cam_pad_mask;
 
     // Triple-buffered 800x600 RGBA8888 frame handoff (game thread -> GL thread)
     pthread_mutex_t frame_mu;
@@ -164,6 +168,7 @@ static int on_android_messagebox(void* user, const char* caption, const char* te
     JNIEnv* env = attach_jni(&did_attach);
     if (!env) return 1;
 
+    atomic_store(&g_app.in_messagebox, true);
     jstring jcap = (*env)->NewStringUTF(env, caption ? caption : "Westward");
     jstring jtxt = (*env)->NewStringUTF(env, text ? text : "");
     jint rc = (*env)->CallIntMethod(env, g_app.activity_ref, g_app.mid_msgbox, jcap, jtxt, (jint)flags);
@@ -173,8 +178,28 @@ static int on_android_messagebox(void* user, const char* caption, const char* te
     }
     (*env)->DeleteLocalRef(env, jcap);
     (*env)->DeleteLocalRef(env, jtxt);
+    atomic_store(&g_app.in_messagebox, false);
     detach_jni(did_attach);
     return (int)rc;
+}
+
+// Surface any recomp_unimplemented() trap immediately on-screen instead of silently freezing!
+static void on_android_error(void* user, const char* msg) {
+    (void)user;
+    LOGE("FATAL TRAP: %s", msg ? msg : "unknown");
+    if (!g_app.activity_ref || !g_app.mid_fatal_err) return;
+    bool did_attach = false;
+    JNIEnv* env = attach_jni(&did_attach);
+    if (!env) return;
+
+    atomic_store(&g_app.in_messagebox, true);
+    jstring jmsg = (*env)->NewStringUTF(env, msg ? msg : "Unknown runtime trap");
+    (*env)->CallVoidMethod(env, g_app.activity_ref, g_app.mid_fatal_err, jmsg);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
+    (*env)->DeleteLocalRef(env, jmsg);
+    detach_jni(did_attach);
 }
 
 static void on_game_present(void* user, const uint32_t* rgba, int w, int h) {
@@ -438,11 +463,13 @@ static void* game_thread_main(void* arg) {
     }
     p->touch_mode = true;
     p->on_present = on_game_present;
+    p->on_error = on_android_error;
     p->on_decode_image = on_android_decode_image;
     p->on_messagebox = on_android_messagebox;
     p->cb_user = &g_app;
     if (atomic_load(&g_app.muted)) ww_bass_set_muted(p, true);
     if (atomic_load(&g_app.paused)) ww_set_paused(p, true);
+    ww_set_camera_pad(p, (uint8_t)atomic_load(&g_app.cam_pad_mask));
 
     if (!ww_process_load_image(p, img_buf, img_sz)) {
         LOGE("ww_process_load_image failed");
@@ -451,8 +478,10 @@ static void* game_thread_main(void* arg) {
     }
     free(img_buf);
 
+    atomic_store(&g_app.proc_alive, true);
     int rc = ww_process_run(p);
-    LOGI("Westward exited cleanly rc=%d frames=%llu", rc, (unsigned long long)p->frame_count);
+    atomic_store(&g_app.proc_alive, false);
+    LOGI("Westward exited rc=%d frames=%llu err='%s'", rc, (unsigned long long)p->frame_count, p->last_error);
     ww_process_shutdown(p);
     free(p);
     g_app.proc = NULL;
@@ -506,6 +535,7 @@ Java_com_westward_recomp_MainActivity_nativeStart(JNIEnv* env, jobject thiz, job
     jclass cls = (*env)->GetObjectClass(env, thiz);
     g_app.mid_decode_img = (*env)->GetMethodID(env, cls, "decodeImageFallback", "([B)[I");
     g_app.mid_msgbox     = (*env)->GetMethodID(env, cls, "showMessageBox", "(Ljava/lang/String;Ljava/lang/String;I)I");
+    g_app.mid_fatal_err  = (*env)->GetMethodID(env, cls, "showFatalError", "(Ljava/lang/String;)V");
     g_app.asset_mgr = AAssetManager_fromJava(env, jassets);
 
     const char* sdir = (*env)->GetStringUTFChars(env, jsave, NULL);
@@ -599,6 +629,51 @@ Java_com_westward_recomp_MainActivity_nativeChar(JNIEnv* env, jobject thiz, jint
     (void)env; (void)thiz;
     if (!g_app.proc) return;
     ww_inject_char(g_app.proc, (uint16_t)ch);
+}
+
+JNIEXPORT void JNICALL
+Java_com_westward_recomp_MainActivity_nativeSetCameraPad(JNIEnv* env, jobject thiz, jint mask) {
+    (void)env; (void)thiz;
+    atomic_store(&g_app.cam_pad_mask, (int)(mask & 0x0F));
+    if (g_app.proc) ww_set_camera_pad(g_app.proc, (uint8_t)(mask & 0x0F));
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_westward_recomp_MainActivity_nativeGetFrameCount(JNIEnv* env, jobject thiz) {
+    (void)env; (void)thiz;
+    if (!atomic_load(&g_app.proc_alive) || !g_app.proc) return -1;
+    if (atomic_load(&g_app.in_messagebox)) return -2; // Suppress watchdog while modal dialog is shown
+    return (jlong)g_app.proc->frame_count;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_westward_recomp_MainActivity_nativeGetStallInfo(JNIEnv* env, jobject thiz) {
+    (void)thiz;
+    char buf[512];
+    if (!atomic_load(&g_app.proc_alive) || !g_app.proc || !g_app.arena) {
+        snprintf(buf, sizeof(buf), "Game thread not running.");
+    } else {
+        WWProcess* p = g_app.proc;
+        CpuContext* c = &p->cpu;
+        uint32_t esp = c->esp;
+        uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0;
+        if (esp >= WW_STACK_BASE && esp + 24u < WW_STACK_TOP) {
+            s0 = mem_rd32(c->mem, esp + 0u);
+            s1 = mem_rd32(c->mem, esp + 4u);
+            s2 = mem_rd32(c->mem, esp + 8u);
+            s3 = mem_rd32(c->mem, esp + 12u);
+            s4 = mem_rd32(c->mem, esp + 16u);
+            s5 = mem_rd32(c->mem, esp + 20u);
+        }
+        snprintf(buf, sizeof(buf),
+                 "frame=%llu paused=%d\neax=0x%08x ecx=0x%08x edx=0x%08x\nesp=0x%08x ebp=0x%08x\nstk: %08x %08x %08x %08x %08x %08x\nerr: %s",
+                 (unsigned long long)p->frame_count, p->paused ? 1 : 0,
+                 c->eax, c->ecx, c->edx, esp, c->ebp,
+                 s0, s1, s2, s3, s4, s5,
+                 p->last_error[0] ? p->last_error : "(none)");
+        LOGE("WATCHDOG STALL: %s", buf);
+    }
+    return (*env)->NewStringUTF(env, buf);
 }
 
 JNIEXPORT jint JNICALL

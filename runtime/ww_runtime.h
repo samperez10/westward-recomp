@@ -175,6 +175,10 @@ typedef struct WWProcess {
 
     // Last error message
     char last_error[384];
+
+    // Android virtual camera pad (bit 0=Left, 1=Right, 2=Up, 3=Down)
+    uint8_t cam_pad_mask;
+    bool cam_pad_prev_active;
 } WWProcess;
 
 // Process lifecycle
@@ -219,6 +223,7 @@ void ww_inject_mouse_button(WWProcess* p, int btn, bool down, int32_t gx, int32_
 void ww_inject_mouse_wheel(WWProcess* p, int32_t delta, int32_t gx, int32_t gy);
 void ww_inject_key(WWProcess* p, uint32_t vk, bool down);
 void ww_inject_char(WWProcess* p, uint16_t ch);
+void ww_set_camera_pad(WWProcess* p, uint8_t mask);
 void ww_request_quit(WWProcess* p);
 
 // Import handlers by DLL

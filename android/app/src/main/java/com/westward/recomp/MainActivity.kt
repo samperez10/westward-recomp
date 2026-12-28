@@ -1,6 +1,8 @@
 package com.westward.recomp
 
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.AssetManager
 import android.graphics.Bitmap
@@ -27,6 +29,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
@@ -53,7 +56,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         private const val PREFS_NAME = "westward_prefs"
         private const val PREF_ASPECT_FILL = "aspect_fill"
-        private const val PREF_ONE_FINGER_PAN = "one_finger_pan"
+        private const val PREF_TOUCH_PAD = "touch_pad_enabled"
         private const val PREF_MUTED = "muted"
 
         private const val BTN_LEFT  = 1
@@ -61,22 +64,32 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         private const val TWO_FINGER_TAP_MAX_MS = 260L
         private const val TWO_FINGER_TAP_SLOP_PX = 28f
+        private const val STALL_WATCHDOG_MS = 8000L
     }
 
     private lateinit var gameView: GameSurfaceView
+    private lateinit var touchControls: WwTouchControlsOverlay
     private lateinit var quickMenu: WwQuickMenuOverlay
     private var splashOverlay: View? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var oneFingerPanMode = false
+    private var touchPadEnabled = true
+    private var shiftHeld = false
+    private var rclickHeld = false
     private var imeShown = false
+    private var activityPaused = false
+    private var fatalShown = false
+    private var stallDialogShowing = false
+    private var lastObservedFrame = -1L
+    private var lastFrameAdvanceMs = 0L
 
     // Multi-touch gesture state machine for Westward:
-    //   - 1-finger tap/drag (default)   -> Left Mouse (drag settlers, lasso, UI buttons/sliders)
-    //   - 1-finger drag (Pan mode ON)   -> Right-Mouse camera pan
-    //   - 2-finger drag                 -> Right-Mouse camera pan (cleanly cancels any 1-finger LMB first)
+    //   - Left-Thumb Compass Pad        -> Independent 8-way camera exploration ([cam+0x84..0x87])
+    //   - 1-finger tap/drag on screen   -> Native Left-Mouse (click, order, lasso box-select, sliders)
+    //   - Right-side R-CLK / SHIFT btns -> Cancel/Right-Click & Multi-Select Shift modifier
+    //   - 2-finger drag                 -> Bonus direct Right-Mouse camera pan
     //   - 2-finger quick tap            -> Shift + Right-Click (group move selected settlers)
-    private enum class GestureMode { IDLE, ONE_FINGER_LMB, ONE_FINGER_PAN, TWO_FINGER_PENDING, TWO_FINGER_PAN }
+    private enum class GestureMode { IDLE, ONE_FINGER_LMB, ONE_FINGER_RMB, TWO_FINGER_PENDING, TWO_FINGER_PAN }
     private var gestureMode = GestureMode.IDLE
     private var primaryPtrId = MotionEvent.INVALID_POINTER_ID
     private var lastX = 0f
@@ -88,14 +101,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private val uiPollRunnable = object : Runnable {
         override fun run() {
             val st = nativeGetUiState()
-            if ((st and STATE_QUIT) != 0) {
+            if ((st and STATE_QUIT) != 0 && !fatalShown) {
                 finish()
                 return
             }
             if ((st and STATE_FIRST_FRAME) != 0 && splashOverlay != null) {
                 val sp = splashOverlay
                 splashOverlay = null
-                sp?.animate()?.alpha(0f)?.setDuration(260)?.withEndAction {
+                sp?.animate()?.alpha(0f)?.setDuration(240)?.withEndAction {
                     sp.visibility = View.GONE
                 }?.start()
             }
@@ -105,6 +118,28 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 imeShown = wantIme
                 gameView.numericMode = wantNum
                 if (wantIme) showSoftKeyboard() else hideSoftKeyboard()
+            }
+            val showPad = touchPadEnabled && (st and STATE_IN_GAME) != 0 && !imeShown
+            val wantVis = if (showPad) View.VISIBLE else View.GONE
+            if (touchControls.visibility != wantVis) {
+                if (wantVis != View.VISIBLE) touchControls.resetAll()
+                touchControls.visibility = wantVis
+            }
+
+            // Lightweight 8s stall watchdog (only after first frame, while active & unpaused)
+            if ((st and STATE_FIRST_FRAME) != 0 && !activityPaused && !fatalShown && !stallDialogShowing) {
+                val fc = nativeGetFrameCount()
+                val now = SystemClock.uptimeMillis()
+                if (fc < 0L) {
+                    // -2 = inside modal MessageBoxA; reset timer cleanly
+                    lastFrameAdvanceMs = now
+                } else if (fc != lastObservedFrame) {
+                    lastObservedFrame = fc
+                    lastFrameAdvanceMs = now
+                } else if (lastFrameAdvanceMs > 0L && (now - lastFrameAdvanceMs) >= STALL_WATCHDOG_MS) {
+                    stallDialogShowing = true
+                    showStallDialog(nativeGetStallInfo())
+                }
             }
             mainHandler.postDelayed(this, 80)
         }
@@ -117,13 +152,15 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val savedAspectFill = prefs.getBoolean(PREF_ASPECT_FILL, false) // Default: FIT 4:3 (non-stretched)
-        val savedOneFingerPan = prefs.getBoolean(PREF_ONE_FINGER_PAN, false)
+        val savedTouchPad = prefs.getBoolean(PREF_TOUCH_PAD, true)
         val savedMuted = prefs.getBoolean(PREF_MUTED, false)
-        oneFingerPanMode = savedOneFingerPan
+        touchPadEnabled = savedTouchPad
         nativeSetAspectFill(savedAspectFill)
         nativeSetMuted(savedMuted)
 
-        val root = FrameLayout(this)
+        val root = FrameLayout(this).apply {
+            isMotionEventSplittingEnabled = true
+        }
         gameView = GameSurfaceView(this).apply {
             holder.addCallback(this@MainActivity)
             onImeChar = { ch -> nativeChar(ch) }
@@ -137,7 +174,29 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             FrameLayout.LayoutParams.MATCH_PARENT
         ))
 
-        // Instant Western loading splash shown until first non-black game frame presents
+        touchControls = WwTouchControlsOverlay(
+            context = this,
+            onCameraPad = { mask -> nativeSetCameraPad(mask) },
+            onRightClickTap = {
+                val cx = if (lastX > 0f) lastX else gameView.width * 0.5f
+                val cy = if (lastY > 0f) lastY else gameView.height * 0.5f
+                nativeMouseButton(BTN_RIGHT, true, cx, cy, shiftHeld)
+                nativeMouseButton(BTN_RIGHT, false, cx, cy, shiftHeld)
+            },
+            onRightClickHoldChanged = { held -> rclickHeld = held },
+            onShiftHoldChanged = { held ->
+                shiftHeld = held
+                nativeKey(0x10, held)
+            }
+        ).apply {
+            updateLayoutForAspect(savedAspectFill)
+        }
+        root.addView(touchControls, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+
+        // Clean dark Western loading splash (never stretches on any aspect ratio)
         val splash = buildStartupSplash()
         splashOverlay = splash
         root.addView(splash, FrameLayout.LayoutParams(
@@ -148,16 +207,17 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         quickMenu = WwQuickMenuOverlay(
             context = this,
             initialAspectFill = savedAspectFill,
-            initialOneFingerPan = savedOneFingerPan,
+            initialTouchPad = savedTouchPad,
             initialMuted = savedMuted,
             onToggleAspect = { fill ->
                 prefs.edit().putBoolean(PREF_ASPECT_FILL, fill).apply()
                 nativeSetAspectFill(fill)
+                touchControls.updateLayoutForAspect(fill)
             },
-            onToggleOneFingerPan = { pan ->
-                releaseAllGestures()
-                oneFingerPanMode = pan
-                prefs.edit().putBoolean(PREF_ONE_FINGER_PAN, pan).apply()
+            onToggleTouchPad = { enabled ->
+                touchPadEnabled = enabled
+                if (!enabled) touchControls.resetAll()
+                prefs.edit().putBoolean(PREF_TOUCH_PAD, enabled).apply()
             },
             onToggleMute = { muted ->
                 prefs.edit().putBoolean(PREF_MUTED, muted).apply()
@@ -214,18 +274,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun buildStartupSplash(): View {
         val container = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#1D1209"))
+            setBackgroundColor(Color.parseColor("#120B05"))
             isClickable = true
         }
-        val bg = ImageView(this).apply {
-            setImageResource(R.drawable.ic_ww_bg)
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            alpha = 0.55f
-        }
-        container.addView(bg, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT
-        ))
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -235,13 +286,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             setImageResource(R.drawable.ic_ww_fg)
             scaleType = ImageView.ScaleType.FIT_CENTER
         }
-        col.addView(logo, LinearLayout.LayoutParams((220 * dp).toInt(), (220 * dp).toInt()))
+        col.addView(logo, LinearLayout.LayoutParams((184 * dp).toInt(), (184 * dp).toInt()))
         val label = TextView(this).apply {
             text = "Loading Westward..."
             setTextColor(Color.parseColor("#FFF7E9CE"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, (8 * dp).toInt(), 0, (12 * dp).toInt())
+            setPadding(0, (6 * dp).toInt(), 0, (12 * dp).toInt())
         }
         col.addView(label)
         val spinner = ProgressBar(this).apply {
@@ -269,12 +320,16 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onResume() {
         super.onResume()
+        activityPaused = false
+        lastFrameAdvanceMs = SystemClock.uptimeMillis()
         nativeSetPaused(false)
         applyImmersiveMode()
     }
 
     override fun onPause() {
+        activityPaused = true
         releaseAllGestures()
+        touchControls.resetAll()
         nativeSetPaused(true)
         super.onPause()
     }
@@ -339,14 +394,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 primaryPtrId = ev.getPointerId(0)
                 lastX = ev.x
                 lastY = ev.y
-                if (oneFingerPanMode) {
-                    gestureMode = GestureMode.ONE_FINGER_PAN
+                if (rclickHeld) {
+                    gestureMode = GestureMode.ONE_FINGER_RMB
                     nativeMouseMove(lastX, lastY, true)
-                    nativeMouseButton(BTN_RIGHT, true, lastX, lastY, false)
+                    nativeMouseButton(BTN_RIGHT, true, lastX, lastY, shiftHeld)
                 } else {
                     gestureMode = GestureMode.ONE_FINGER_LMB
                     nativeMouseMove(lastX, lastY, true)
-                    nativeMouseButton(BTN_LEFT, true, lastX, lastY, false)
+                    nativeMouseButton(BTN_LEFT, true, lastX, lastY, shiftHeld)
                 }
             }
 
@@ -354,9 +409,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 if (ev.pointerCount == 2) {
                     // Cleanly cancel any active 1-finger button before entering 2-finger gesture
                     if (gestureMode == GestureMode.ONE_FINGER_LMB) {
-                        nativeMouseButton(BTN_LEFT, false, lastX, lastY, false)
-                    } else if (gestureMode == GestureMode.ONE_FINGER_PAN) {
-                        nativeMouseButton(BTN_RIGHT, false, lastX, lastY, false)
+                        nativeMouseButton(BTN_LEFT, false, lastX, lastY, shiftHeld)
+                    } else if (gestureMode == GestureMode.ONE_FINGER_RMB) {
+                        nativeMouseButton(BTN_RIGHT, false, lastX, lastY, shiftHeld)
                     }
                     val mx = (ev.getX(0) + ev.getX(1)) * 0.5f
                     val my = (ev.getY(0) + ev.getY(1)) * 0.5f
@@ -372,7 +427,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
             MotionEvent.ACTION_MOVE -> {
                 when (gestureMode) {
-                    GestureMode.ONE_FINGER_LMB, GestureMode.ONE_FINGER_PAN -> {
+                    GestureMode.ONE_FINGER_LMB, GestureMode.ONE_FINGER_RMB -> {
                         val idx = ev.findPointerIndex(primaryPtrId)
                         if (idx >= 0) {
                             lastX = ev.getX(idx)
@@ -454,9 +509,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun releaseAllGestures() {
         when (gestureMode) {
-            GestureMode.ONE_FINGER_LMB -> nativeMouseButton(BTN_LEFT, false, lastX, lastY, false)
-            GestureMode.ONE_FINGER_PAN, GestureMode.TWO_FINGER_PAN ->
-                nativeMouseButton(BTN_RIGHT, false, lastX, lastY, false)
+            GestureMode.ONE_FINGER_LMB -> nativeMouseButton(BTN_LEFT, false, lastX, lastY, shiftHeld)
+            GestureMode.ONE_FINGER_RMB, GestureMode.TWO_FINGER_PAN ->
+                nativeMouseButton(BTN_RIGHT, false, lastX, lastY, shiftHeld)
             else -> {}
         }
         gestureMode = GestureMode.IDLE
@@ -587,6 +642,59 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         return result.get()
     }
 
+    @Suppress("unused")
+    fun showFatalError(message: String) {
+        fatalShown = true
+        mainHandler.post {
+            if (isFinishing || isDestroyed) return@post
+            AlertDialog.Builder(this)
+                .setTitle("Westward Runtime Error")
+                .setMessage(message)
+                .setCancelable(false)
+                .setNeutralButton("Copy Info") { _, _ ->
+                    copyDiagnosticText(message)
+                    finish()
+                }
+                .setPositiveButton("Exit") { _, _ -> finish() }
+                .show()
+        }
+    }
+
+    private fun showStallDialog(info: String) {
+        if (isFinishing || isDestroyed) return
+        AlertDialog.Builder(this)
+            .setTitle("Game Appears Frozen")
+            .setMessage("No new frames for 8s.\n\n$info")
+            .setCancelable(true)
+            .setNeutralButton("Copy Info") { _, _ ->
+                copyDiagnosticText(info)
+                stallDialogShowing = false
+                lastFrameAdvanceMs = SystemClock.uptimeMillis()
+                applyImmersiveMode()
+            }
+            .setNegativeButton("Wait") { _, _ ->
+                stallDialogShowing = false
+                lastFrameAdvanceMs = SystemClock.uptimeMillis()
+                applyImmersiveMode()
+            }
+            .setPositiveButton("Exit") { _, _ ->
+                nativeShutdown()
+                finish()
+            }
+            .setOnCancelListener {
+                stallDialogShowing = false
+                lastFrameAdvanceMs = SystemClock.uptimeMillis()
+                applyImmersiveMode()
+            }
+            .show()
+    }
+
+    private fun copyDiagnosticText(text: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("Westward Error", text))
+        Toast.makeText(this, "Copied error info to clipboard", Toast.LENGTH_SHORT).show()
+    }
+
     // ---- Native JNI declarations ----
     private external fun nativeStart(assets: AssetManager, saveDir: String)
     private external fun nativeSetSurface(surface: Surface?)
@@ -599,6 +707,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private external fun nativeMouseWheel(delta: Int, vx: Float, vy: Float)
     private external fun nativeKey(vk: Int, down: Boolean)
     private external fun nativeChar(ch: Int)
+    private external fun nativeSetCameraPad(mask: Int)
+    private external fun nativeGetFrameCount(): Long
+    private external fun nativeGetStallInfo(): String
     private external fun nativeGetUiState(): Int
     private external fun nativeShutdown()
 }

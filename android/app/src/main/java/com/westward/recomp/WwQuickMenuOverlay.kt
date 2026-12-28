@@ -18,7 +18,7 @@ import android.widget.TextView
  * Minimal, unobtrusive right-edge Quick Menu for Westward on Android.
  * Contains ONLY essential controls (no manual keyboard button; IME is automatic via UIEditBox hooks):
  *   1. Display: FIT 4:3 / FILL
- *   2. 1-Finger: Drag / Pan
+ *   2. Touch Pad: ON / OFF
  *   3. Audio: ON / MUTED
  *   4. Back / Menu (ESC)
  *   5. Exit Game
@@ -26,17 +26,17 @@ import android.widget.TextView
 class WwQuickMenuOverlay(
     context: Context,
     initialAspectFill: Boolean = false,
-    initialOneFingerPan: Boolean = false,
+    initialTouchPad: Boolean = true,
     initialMuted: Boolean = false,
     private val onToggleAspect: (Boolean) -> Unit,
-    private val onToggleOneFingerPan: (Boolean) -> Unit,
+    private val onToggleTouchPad: (Boolean) -> Unit,
     private val onToggleMute: (Boolean) -> Unit,
     private val onSendEscape: () -> Unit,
     private val onRequestExit: () -> Unit
 ) : FrameLayout(context) {
 
     private var aspectFill = initialAspectFill
-    private var oneFingerPan = initialOneFingerPan
+    private var touchPadEnabled = initialTouchPad
     private var muted = initialMuted
     private var expanded = false
 
@@ -44,7 +44,7 @@ class WwQuickMenuOverlay(
     private lateinit var tabView: TextView
     private lateinit var drawerView: LinearLayout
     private lateinit var btnAspect: TextView
-    private lateinit var btnPanMode: TextView
+    private lateinit var btnTouchPad: TextView
     private lateinit var btnMute: TextView
 
     private val fadeTabRunnable = Runnable {
@@ -115,10 +115,10 @@ class WwQuickMenuOverlay(
             btnAspect.text = if (aspectFill) "Display: FILL" else "Display: FIT 4:3"
             onToggleAspect(aspectFill)
         }
-        btnPanMode = makeItem(if (oneFingerPan) "1-Finger: Pan" else "1-Finger: Drag") {
-            oneFingerPan = !oneFingerPan
-            btnPanMode.text = if (oneFingerPan) "1-Finger: Pan" else "1-Finger: Drag"
-            onToggleOneFingerPan(oneFingerPan)
+        btnTouchPad = makeItem(if (touchPadEnabled) "Touch Pad: ON" else "Touch Pad: OFF") {
+            touchPadEnabled = !touchPadEnabled
+            btnTouchPad.text = if (touchPadEnabled) "Touch Pad: ON" else "Touch Pad: OFF"
+            onToggleTouchPad(touchPadEnabled)
         }
         btnMute = makeItem(if (muted) "Audio: MUTED" else "Audio: ON") {
             muted = !muted
@@ -135,7 +135,7 @@ class WwQuickMenuOverlay(
         }
 
         drawerView.addView(btnAspect)
-        drawerView.addView(btnPanMode)
+        drawerView.addView(btnTouchPad)
         drawerView.addView(btnMute)
         drawerView.addView(btnEsc)
         drawerView.addView(btnExit)

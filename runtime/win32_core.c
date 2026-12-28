@@ -233,6 +233,19 @@ void ww_call_guest_stdcall4(WWProcess* p, uint32_t fn_va, uint32_t a0, uint32_t 
 }
 
 void ww_pump_messages(WWProcess* p) {
+    // Apply Android virtual 8-way camera pad directly into Westward's native Camera scroll
+    // flags ([0x00524378] + 0x84..0x87: left, right, up, down) — 100% independent of cursor!
+    uint8_t pad = p->cam_pad_mask;
+    if (pad != 0 || p->cam_pad_prev_active) {
+        uint32_t cam = mem_rd32(p->cpu.mem, 0x00524378u);
+        if (cam >= 0x00400000u && cam < WW_HEAP_LIMIT) {
+            mem_wr8(p->cpu.mem, cam + 0x00000084u, (pad & 1u) ? 1u : 0u);
+            mem_wr8(p->cpu.mem, cam + 0x00000085u, (pad & 2u) ? 1u : 0u);
+            mem_wr8(p->cpu.mem, cam + 0x00000086u, (pad & 4u) ? 1u : 0u);
+            mem_wr8(p->cpu.mem, cam + 0x00000087u, (pad & 8u) ? 1u : 0u);
+        }
+        p->cam_pad_prev_active = (pad != 0);
+    }
     if (!p->wndproc_va) return;
     WWWinMsg m;
     int budget = 32;
@@ -320,6 +333,10 @@ void ww_inject_key(WWProcess* p, uint32_t vk, bool down) {
 
 void ww_inject_char(WWProcess* p, uint16_t ch) {
     ww_post_msg(p, p->main_hwnd, 0x0102u, (uint32_t)ch, 1u);
+}
+
+void ww_set_camera_pad(WWProcess* p, uint8_t mask) {
+    if (p) p->cam_pad_mask = mask & 0x0Fu;
 }
 
 void ww_request_quit(WWProcess* p) {

@@ -31,8 +31,8 @@
 //     BASS_Set3DPosition, BASS_ChannelSet3DPosition, BASS_Apply3D.
 //   - BASS 2.1 Windows ABI: __stdcall.
 
-#define WW_MAX_SAMPLES  256
-#define WW_MAX_VOICES   64
+#define WW_MAX_SAMPLES  512
+#define WW_MAX_VOICES   128
 #define BASS_SAMPLE_LOOP 4u
 
 typedef struct {
@@ -191,6 +191,7 @@ static void bass_audio_callback(ma_device* dev, void* output, const void* input,
                     idx = (uint32_t)pos;
                 } else {
                     v->playing = false;
+                    if (!v->is_stream) v->used = false;
                     break;
                 }
             }
@@ -201,7 +202,10 @@ static void bass_audio_callback(ma_device* dev, void* output, const void* input,
             pos += step;
         }
         v->play_pos = (uint32_t)pos;
-        if (!v->loop && v->play_pos >= v->frames) v->playing = false;
+        if (!v->loop && v->play_pos >= v->frames) {
+            v->playing = false;
+            if (!v->is_stream) v->used = false;
+        }
     }
     pthread_mutex_unlock(&b->lock);
 
@@ -475,7 +479,17 @@ bool ww_bass_call(WWProcess* p, const char* dll, const char* sym) {
                 break;
             }
         }
-        if (vslot < 0) vslot = 1;
+        if (vslot < 0) {
+            // Steal an active non-stream SFX voice rather than ever clobbering a music stream
+            for (int i = 1; i < WW_MAX_VOICES; i++) {
+                if (!b->voices[i].is_stream) { vslot = i; break; }
+            }
+        }
+        if (vslot < 0) {
+            pthread_mutex_unlock(&b->lock);
+            ret_stdcall(c, 2, 0u);
+            return true;
+        }
         WWBassVoice* v = &b->voices[vslot];
         memset(v, 0, sizeof(*v));
         v->used = true;
@@ -518,7 +532,16 @@ bool ww_bass_call(WWProcess* p, const char* dll, const char* sym) {
         pthread_mutex_lock(&b->lock);
         int vslot = -1;
         for (int i = 1; i < WW_MAX_VOICES; i++) {
-            if (!b->voices[i].used) { vslot = i; break; }
+            if (!b->voices[i].used || (!b->voices[i].is_stream && !b->voices[i].playing)) {
+                vslot = i;
+                break;
+            }
+        }
+        if (vslot < 0) {
+            // Reclaim any non-stream slot so music/dialog streams never fail after heavy combat SFX
+            for (int i = 1; i < WW_MAX_VOICES; i++) {
+                if (!b->voices[i].is_stream) { vslot = i; break; }
+            }
         }
         if (vslot < 0) {
             pthread_mutex_unlock(&b->lock);

@@ -385,9 +385,12 @@ static void do_alpha_blt_fast(WWGapiSurface* dst, int dx, int dy,
     }
     if (sl < 0) { dx -= sl; al -= sl; sl = 0; }
     if (st < 0) { dy -= st; at -= st; st = 0; }
+    if (al < 0) { dx -= al; sl -= al; al = 0; }
+    if (at < 0) { dy -= at; st -= at; at = 0; }
     if (sr > src->width) sr = src->width;
     if (sb > src->height) sb = src->height;
     int bw = sr - sl, bh = sb - st;
+    if (al >= alpha->width || at >= alpha->height) return;
     if (al + bw > alpha->width) bw = alpha->width - al;
     if (at + bh > alpha->height) bh = alpha->height - at;
     if (bw <= 0 || bh <= 0) return;
@@ -425,21 +428,71 @@ static void do_alpha_blt_fast(WWGapiSurface* dst, int dx, int dy,
     dst->dirty = true;
 }
 
+static int line_outcode(int64_t x, int64_t y, int64_t cl, int64_t ct, int64_t cr, int64_t cb) {
+    int code = 0;
+    if (x < cl) code |= 1;
+    else if (x > cr) code |= 2;
+    if (y < ct) code |= 4;
+    else if (y > cb) code |= 8;
+    return code;
+}
+
 static void draw_line_clipped(WWGapiSurface* s, int x1, int y1, int x2, int y2, uint32_t rgba, uint32_t opacity) {
     int cl, ct, cr, cb;
     get_clip_bounds(s, &cl, &ct, &cr, &cb);
-    int dx = abs(x2 - x1), sx = x1 < x2 ? 1 : -1;
-    int dy = -abs(y2 - y1), sy = y1 < y2 ? 1 : -1;
+    if (cl >= cr || ct >= cb) return;
+
+    // 64-bit Cohen-Sutherland clip prevents signed overflow & infinite loops on huge/INT_MIN coords
+    int64_t ax = x1, ay = y1, bx = x2, by = y2;
+    int64_t rmax = (int64_t)cr - 1, bmax = (int64_t)cb - 1;
+    int c0 = line_outcode(ax, ay, cl, ct, rmax, bmax);
+    int c1 = line_outcode(bx, by, cl, ct, rmax, bmax);
+    for (int guard = 0; guard < 16; guard++) {
+        if ((c0 | c1) == 0) break;
+        if (c0 & c1) return;
+        int out = c0 ? c0 : c1;
+        int64_t nx = 0, ny = 0;
+        if (out & 8) {
+            if (by == ay) return;
+            nx = ax + (bx - ax) * (bmax - ay) / (by - ay);
+            ny = bmax;
+        } else if (out & 4) {
+            if (by == ay) return;
+            nx = ax + (bx - ax) * (ct - ay) / (by - ay);
+            ny = ct;
+        } else if (out & 2) {
+            if (bx == ax) return;
+            ny = ay + (by - ay) * (rmax - ax) / (bx - ax);
+            nx = rmax;
+        } else {
+            if (bx == ax) return;
+            ny = ay + (by - ay) * (cl - ax) / (bx - ax);
+            nx = cl;
+        }
+        if (out == c0) {
+            ax = nx; ay = ny;
+            c0 = line_outcode(ax, ay, cl, ct, rmax, bmax);
+        } else {
+            bx = nx; by = ny;
+            c1 = line_outcode(bx, by, cl, ct, rmax, bmax);
+        }
+    }
+    if ((c0 | c1) != 0) return;
+
+    int cx = (int)ax, cy = (int)ay, ex = (int)bx, ey = (int)by;
+    int dx = abs(ex - cx), sx = cx < ex ? 1 : -1;
+    int dy = -abs(ey - cy), sy = cy < ey ? 1 : -1;
     int err = dx + dy;
-    for (;;) {
-        if (x1 >= cl && x1 < cr && y1 >= ct && y1 < cb) {
-            uint32_t* px = &s->pixels[y1 * s->width + x1];
+    int max_steps = (cr - cl) + (cb - ct) + 8;
+    for (int step = 0; step <= max_steps; step++) {
+        if (cx >= cl && cx < cr && cy >= ct && cy < cb) {
+            uint32_t* px = &s->pixels[cy * s->width + cx];
             *px = (opacity >= 255u) ? rgba : blend_pixel(*px, rgba, opacity);
         }
-        if (x1 == x2 && y1 == y2) break;
+        if (cx == ex && cy == ey) break;
         int e2 = 2 * err;
-        if (e2 >= dy) { err += dy; x1 += sx; }
-        if (e2 <= dx) { err += dx; y1 += sy; }
+        if (e2 >= dy) { err += dy; cx += sx; }
+        if (e2 <= dx) { err += dx; cy += sy; }
     }
     s->dirty = true;
 }
