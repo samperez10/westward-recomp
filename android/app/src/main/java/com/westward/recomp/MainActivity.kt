@@ -523,11 +523,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 lastX = ev.x
                 lastY = ev.y
                 if (orderArmed || orderHeld) {
-                    // ORDER mode -> zero-jitter native Westward Shift + Right-Click remote move order!
-                    // Coordinates stay locked at (downX, downY) so sub_44436b sees drag_delta == (0, 0).
+                    // ORDER mode -> native Westward Shift + Left-Click (sub_4441f0 -> L_44436b)!
+                    // Emit down + up immediately at (downX, downY); ww_pump_messages paces them
+                    // across consecutive frames with [0x524384]+0x98 held and zero drag delta.
                     gestureMode = GestureMode.ONE_FINGER_ORDER
                     nativeMouseMove(lastX, lastY, true)
-                    nativeMouseButton(BTN_RIGHT, true, lastX, lastY, true)
+                    nativeMouseButton(BTN_LEFT, true, lastX, lastY, true)
+                    nativeMouseButton(BTN_LEFT, false, lastX, lastY, true)
+                    nativeMouseMove(lastX, lastY, false)
                 } else if (rclickHeld) {
                     gestureMode = GestureMode.ONE_FINGER_RMB
                     nativeMouseMove(lastX, lastY, true)
@@ -543,8 +546,6 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 if (ev.pointerCount == 2) {
                     if (gestureMode == GestureMode.ONE_FINGER_LMB) {
                         nativeMouseButton(BTN_LEFT, false, lastX, lastY, false)
-                    } else if (gestureMode == GestureMode.ONE_FINGER_ORDER) {
-                        nativeMouseButton(BTN_RIGHT, false, lastX, lastY, true)
                     } else if (gestureMode == GestureMode.ONE_FINGER_RMB) {
                         nativeMouseButton(BTN_RIGHT, false, lastX, lastY, false)
                     }
@@ -603,10 +604,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 if (gestureMode == GestureMode.TWO_FINGER_PENDING) {
                     val dt = SystemClock.uptimeMillis() - twoDownTime
                     if (dt <= TWO_FINGER_TAP_MAX_MS) {
-                        // Quick 2-finger tap = native Shift + Right-Click (send selected settler(s) here!)
+                        // Quick 2-finger tap = native Shift + Left-Click (send selected settler(s) here!)
                         nativeMouseMove(twoMidStartX, twoMidStartY, true)
-                        nativeMouseButton(BTN_RIGHT, true, twoMidStartX, twoMidStartY, true)
-                        nativeMouseButton(BTN_RIGHT, false, twoMidStartX, twoMidStartY, true)
+                        nativeMouseButton(BTN_LEFT, true, twoMidStartX, twoMidStartY, true)
+                        nativeMouseButton(BTN_LEFT, false, twoMidStartX, twoMidStartY, true)
                     }
                     gestureMode = GestureMode.IDLE
                     nativeMouseMove(lastX, lastY, false)
@@ -649,8 +650,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun releaseAllGestures() {
         when (gestureMode) {
             GestureMode.ONE_FINGER_LMB -> nativeMouseButton(BTN_LEFT, false, lastX, lastY, false)
-            GestureMode.ONE_FINGER_ORDER ->
-                nativeMouseButton(BTN_RIGHT, false, lastX, lastY, true)
+            GestureMode.ONE_FINGER_ORDER -> {
+                // Already emitted paced DOWN + UP cleanly on ACTION_DOWN
+            }
             GestureMode.ONE_FINGER_RMB ->
                 nativeMouseButton(BTN_RIGHT, false, lastX, lastY, false)
             GestureMode.TWO_FINGER_PAN ->

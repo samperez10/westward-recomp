@@ -58,6 +58,7 @@ typedef struct {
     uint8_t* arena;
     WWProcess* proc;
     atomic_bool proc_alive;
+    atomic_bool game_exited;
     atomic_bool in_messagebox;
     pthread_t game_tid;
     pthread_t gl_tid;
@@ -580,6 +581,9 @@ static void* game_thread_main(void* arg) {
 
     atomic_store(&g_app.proc_alive, true);
     int rc = ww_process_run(p);
+    if (p->last_error[0] == '\0' && !atomic_load(&g_app.stop_requested)) {
+        atomic_store(&g_app.game_exited, true);
+    }
     atomic_store(&g_app.proc_alive, false);
     LOGI("Westward exited rc=%d frames=%llu err='%s'", rc, (unsigned long long)p->frame_count, p->last_error);
     ww_process_shutdown(p);
@@ -661,6 +665,7 @@ static void join_and_reset_threads(void) {
     pthread_mutex_unlock(&g_app.frame_mu);
 
     atomic_store(&g_app.load_stage, 0);
+    atomic_store(&g_app.game_exited, false);
     atomic_store(&g_app.in_messagebox, false);
     g_app.started = false;
 }
@@ -711,6 +716,7 @@ Java_com_westward_recomp_MainActivity_nativeStart(JNIEnv* env, jobject thiz, job
 
     g_app.started = true;
     atomic_store(&g_app.stop_requested, false);
+    atomic_store(&g_app.game_exited, false);
     atomic_store(&g_app.gl_stop, false);
     atomic_store(&g_app.paused, false);
     atomic_store(&g_app.load_stage, 0);
@@ -915,6 +921,7 @@ Java_com_westward_recomp_MainActivity_nativeGetStallInfo(JNIEnv* env, jobject th
 JNIEXPORT jint JNICALL
 Java_com_westward_recomp_MainActivity_nativeGetUiState(JNIEnv* env, jobject thiz) {
     (void)env; (void)thiz;
+    if (atomic_load(&g_app.game_exited)) return (jint)WW_STATE_QUIT;
     WWProcess* p = g_app.proc;
     if (!p || !atomic_load(&g_app.proc_alive)) return 0;
     uint32_t flags = 0;
