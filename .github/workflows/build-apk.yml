@@ -1,0 +1,126 @@
+name: Build Westward Android ARM64 APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Install build dependencies & NDK 26.1.10909125
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build p7zip-full ccache unzip
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pefile capstone unicorn pillow
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "cmake;3.22.1" \
+            "ndk;26.1.10909125"
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ww-ccache-${{ runner.os }}-${{ hashFiles('runtime/**', 'android/app/src/main/cpp/**', 'tools/**') }}
+          restore-keys: |
+            ww-ccache-${{ runner.os }}-
+
+      - name: Download retail Westward archive from assets-ww release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/ww-retail /tmp/ww-unpacked
+          gh release download assets-ww --dir /tmp/ww-retail --pattern "*.7z"
+          7z x /tmp/ww-retail/*.7z -o/tmp/ww-retail/extracted -y
+          WW_DIR=$(dirname "$(find /tmp/ww-retail/extracted -iname 'Westward.exe' | head -n 1)")
+          echo "WW_DIR=${WW_DIR}" >> "$GITHUB_ENV"
+          ls -la "${WW_DIR}"
+
+      - name: De-SecuROM, Static Lift, Icons & Asset Packing
+        run: |
+          python3 tools/deobf_pe.py \
+            --exe "${WW_DIR}/Westward.exe" \
+            --out /tmp/ww-unpacked \
+            --force-unpack
+          python3 tools/ww_lift.py \
+            /tmp/ww-unpacked/Westward_unpacked.exe \
+            -o generated
+          python3 tools/build_ww_icon.py \
+            "${WW_DIR}" \
+            inputs/res
+          python3 tools/pack_android_assets.py \
+            "${WW_DIR}" \
+            generated \
+            inputs/assets/ww
+
+      - name: Decode Release Keystore (if configured)
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > /tmp/ww-release.p12
+            echo "ANDROID_KEYSTORE_PATH=/tmp/ww-release.p12" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Signed ARM64 Release APK
+        env:
+          WW_USE_CCACHE: '1'
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ccache -z || true
+          gradle -p android :app:assembleRelease --no-daemon --stacktrace
+          ccache -s || true
+          cp android/app/build/outputs/apk/release/app-release*.apk westward-arm64.apk
+          ls -lh westward-arm64.apk
+
+      - name: Verify APK integrity, signature & asset completeness
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          unzip -t westward-arm64.apk > /dev/null
+          "$SDK/build-tools/34.0.0/apksigner" verify --verbose westward-arm64.apk
+          "$SDK/build-tools/34.0.0/aapt2" dump badging westward-arm64.apk | head -n 20
+          unzip -l westward-arm64.apk | grep -q "lib/arm64-v8a/libwestward.so"
+          unzip -l westward-arm64.apk | grep -q "assets/ww/exe/image.bin"
+          unzip -l westward-arm64.apk | grep -q "assets/ww/dir_index.txt"
+          unzip -l westward-arm64.apk | grep -q "assets/ww/assets/Westward_01.data"
+          echo "APK verification PASSED!"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: westward-arm64-apk
+          path: westward-arm64.apk
+
+      - name: Publish to latest-apk release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete latest-apk --yes --cleanup-tag || true
+          gh release create latest-apk westward-arm64.apk \
+            --title "Westward ARM64 APK (Latest)" \
+            --notes "Automated arm64-v8a build from commit ${GITHUB_SHA}."

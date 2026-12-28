@@ -1,0 +1,56 @@
+name: Westward Host Lift & CTest
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  host-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake clang p7zip-full libjpeg-dev zlib1g-dev
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pefile capstone unicorn
+
+      - name: Download retail Westward archive from assets-ww release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/ww-retail /tmp/ww-unpacked
+          gh release download assets-ww --dir /tmp/ww-retail --pattern "*.7z"
+          7z x /tmp/ww-retail/*.7z -o/tmp/ww-retail/extracted -y
+          WW_DIR=$(dirname "$(find /tmp/ww-retail/extracted -iname 'Westward.exe' | head -n 1)")
+          echo "WW_DIR=${WW_DIR}" >> "$GITHUB_ENV"
+          ls -la "${WW_DIR}"
+
+      - name: De-SecuROM & Unpack Westward.exe
+        run: |
+          python3 tools/deobf_pe.py \
+            --exe "${WW_DIR}/Westward.exe" \
+            --out /tmp/ww-unpacked \
+            --force-unpack
+
+      - name: Static x86 -> C11 Lift
+        run: |
+          python3 tools/ww_lift.py \
+            /tmp/ww-unpacked/Westward_unpacked.exe \
+            -o generated
+
+      - name: Configure & Build Host Binary
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DWW_ASSETS="${WW_DIR}"
+          cmake --build build -j"$(nproc)"
+
+      - name: Run CTest Verification Suite
+        run: |
+          ctest --test-dir build --output-on-failure -V

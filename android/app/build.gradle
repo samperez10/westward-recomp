@@ -1,0 +1,107 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+def repoRoot = rootProject.projectDir.parentFile
+def wwGenDir = new File(repoRoot, 'generated').absolutePath
+def wwAssetsDir = new File(repoRoot, 'inputs/assets')
+def wwGenResDir = new File(repoRoot, 'inputs/res')
+def hasCcache = (System.getenv('WW_USE_CCACHE') == '1') || (new File('/usr/bin/ccache').exists())
+
+android {
+    namespace 'com.westward.recomp'
+    compileSdk 34
+    ndkVersion '26.1.10909125'
+
+    defaultConfig {
+        applicationId 'com.westward.recomp'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '1.0.0'
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+
+        externalNativeBuild {
+            cmake {
+                arguments '-DWW_BUILD_ANDROID_APK=ON',
+                          "-DWW_GEN_DIR=${wwGenDir}",
+                          '-DANDROID_STL=none'
+                if (hasCcache) {
+                    arguments '-DCMAKE_C_COMPILER_LAUNCHER=ccache'
+                }
+            }
+        }
+    }
+
+    sourceSets {
+        main {
+            if (wwAssetsDir.exists()) {
+                assets.srcDirs += [wwAssetsDir]
+            }
+            if (wwGenResDir.exists()) {
+                res.srcDirs += [wwGenResDir]
+            }
+        }
+    }
+
+    androidResources {
+        // Keep game archives & Harvard image.bin uncompressed for instant mmap/AAsset reads
+        noCompress += ['data', 'zdata', 'bin', 'ogg', 'wav']
+    }
+
+    signingConfigs {
+        release {
+            def ksPath = System.getenv('ANDROID_KEYSTORE_PATH')
+            def ksPass = System.getenv('ANDROID_KEYSTORE_PASSWORD')
+            def keyAliasEnv = System.getenv('ANDROID_KEY_ALIAS')
+            def keyPassEnv = System.getenv('ANDROID_KEY_PASSWORD')
+            if (ksPath && new File(ksPath).exists()) {
+                storeFile file(ksPath)
+                storeType 'PKCS12'
+                storePassword ksPass
+                keyAlias (keyAliasEnv ?: 'ww_recomp')
+                keyPassword (keyPassEnv ?: ksPass)
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            def ksPath = System.getenv('ANDROID_KEYSTORE_PATH')
+            if (ksPath && new File(ksPath).exists()) {
+                signingConfig signingConfigs.release
+            } else {
+                signingConfig signingConfigs.debug
+            }
+        }
+        debug {
+            debuggable true
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path file('../../CMakeLists.txt')
+            version '3.22.1'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core-ktx:1.12.0'
+    implementation 'androidx.appcompat:appcompat:1.6.1'
+}

@@ -1,0 +1,28 @@
+# Build outputs & generated lifted code
+build/
+generated/
+inputs/
+work/
+signing/
+*.apk
+*.aab
+*.p12
+*.jks
+*.keystore
+*.exe
+*.dll
+*.zdata
+*.data
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/local.properties
+
+# Python / OS
+__pycache__/
+*.pyc
+.DS_Store
+*.log
