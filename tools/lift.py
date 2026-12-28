@@ -249,7 +249,13 @@ def parse_msvc_funcinfo(
     return unwinds, catches, funcinfo_vas
 
 
-def discover_image(pe: pefile.PE, seeds: Set[int], fn_prefix: str = "", securom_peepholes: bool = True) -> dict:
+def discover_image(
+    pe: pefile.PE,
+    seeds: Set[int],
+    fn_prefix: str = "",
+    securom_peepholes: bool = True,
+    optional_seeds: Optional[Set[int]] = None,
+) -> dict:
     """Discover reachable code, jump tables, imports, and function entries across all exec sections."""
     image_base = pe.OPTIONAL_HEADER.ImageBase
     oep_va = image_base + pe.OPTIONAL_HEADER.AddressOfEntryPoint
@@ -649,7 +655,11 @@ def discover_image(pe: pefile.PE, seeds: Set[int], fn_prefix: str = "", securom_
             cur = ins.address + ins.size
         return True
 
-    for is_lo, candidates in ((False, data_ptr_hi), (True, data_ptr_lo)):
+    for is_lo, candidates in (
+        (False, data_ptr_hi),
+        (True, data_ptr_lo),
+        (True, optional_seeds or set()),
+    ):
         for val in sorted(candidates):
             cs = code.section_for(val)
             if cs is None:
@@ -1698,8 +1708,9 @@ def lift_module(
     return_const_vas=None,
     hook_vas=None,
     fn_prefix="",
+    optional_seeds=None,
 ):
-    disc = discover_image(pe, seeds, fn_prefix=fn_prefix)
+    disc = discover_image(pe, seeds, fn_prefix=fn_prefix, optional_seeds=optional_seeds)
     missing = (seeds | {disc["oep"]}) - disc["func_entries"]
     if missing:
         raise ValueError(f"Missing {module} entry points: {sorted(missing)}")

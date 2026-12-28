@@ -12,6 +12,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS_DIR))
 
 import pefile
+from capstone import CS_ARCH_X86, CS_MODE_32, Cs
 from lift import lift_module
 
 WW_NUM_TUS = 8
@@ -87,6 +88,77 @@ def _collect_rtti_vtable_targets(pe: pefile.PE) -> set[int]:
     return targets
 
 
+_GOOD_START_MNEMS = {
+    "push", "mov", "sub", "lea", "xor", "cmp", "test", "fld", "movzx", "movsx",
+    "jmp", "call", "ret", "retn", "and", "or", "inc", "dec", "add", "fldz",
+    "fld1", "fild", "nop",
+}
+_BAD_BODY_MNEMS = {
+    "int3", "hlt", "in", "out", "insb", "outsb", "iret", "iretd", "cli", "sti",
+    "arpl", "bound", "aam", "aad", "daa", "das", "aaa", "aas", "into", "les",
+    "lds", "salc", "icebp", "ud2",
+}
+
+
+def _collect_securom_f_exec_targets(pe: pefile.PE, sf_path: Path) -> set[int]:
+    """Seed executable function pointers decrypted by SecuROM Idiom F (e.g. event callbacks like 0x00466c40)."""
+    if not sf_path.is_file():
+        return set()
+    img_base = pe.OPTIONAL_HEADER.ImageBase
+    exec_ranges = [
+        (img_base + s.VirtualAddress, img_base + s.VirtualAddress + s.Misc_VirtualSize)
+        for s in pe.sections
+        if s.Name.rstrip(b"\x00") in (b".text", b".text2", b".text3")
+    ]
+    targets: set[int] = set()
+    for e in json.loads(sf_path.read_text()):
+        for key in ("eax", "imm"):
+            v = int(e[key], 0)
+            if any(lo <= v < hi for lo, hi in exec_ranges):
+                targets.add(v)
+    return targets
+
+
+def _collect_cc_aligned_functions(pe: pefile.PE) -> set[int]:
+    """Sweep 16-byte 0xCC-padded MSVC functions across .text/.text2/.text3 so SecuROM-encrypted callbacks are never missed."""
+    img_base = pe.OPTIONAL_HEADER.ImageBase
+    md = Cs(CS_ARCH_X86, CS_MODE_32)
+    text_sec = next((s for s in pe.sections if s.Name.rstrip(b"\x00") == b".text"), None)
+    text_lo = (img_base + text_sec.VirtualAddress) if text_sec else 0x00401000
+    text_hi = (text_lo + text_sec.Misc_VirtualSize) if text_sec else 0x004F4000
+
+    found: set[int] = set()
+    for sec in pe.sections:
+        if sec.Name.rstrip(b"\x00") not in (b".text", b".text2", b".text3"):
+            continue
+        sva = img_base + sec.VirtualAddress
+        data = sec.get_data()[: sec.Misc_VirtualSize]
+        n = len(data)
+        for off in range(16, n - 16, 16):
+            if data[off - 1] != 0xCC:
+                continue
+            b0 = data[off]
+            if b0 in (0xCC, 0x00, 0x90):
+                continue
+            w0 = struct.unpack_from("<I", data, off)[0]
+            if text_lo <= w0 < text_hi:
+                continue
+            va = sva + off
+            insns = list(md.disasm(data[off : min(n, off + 64)], va))
+            if not insns or insns[0].mnemonic not in _GOOD_START_MNEMS:
+                continue
+            ok = True
+            for ins in insns[:12]:
+                if ins.mnemonic in _BAD_BODY_MNEMS:
+                    ok = False
+                    break
+                if ins.mnemonic in ("ret", "retn", "jmp"):
+                    break
+            if ok:
+                found.add(va)
+    return found
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path, help="Path to clean de-SecuROM Westward_unpacked.exe")
@@ -99,6 +171,12 @@ def main() -> None:
     rtti_targets = _collect_rtti_vtable_targets(pe)
     seeds.update(rtti_targets)
 
+    sf_path = args.exe.parent / "securom_f_table.json"
+    sf_targets = _collect_securom_f_exec_targets(pe, sf_path)
+    seeds.update(sf_targets)
+
+    cc_targets = _collect_cc_aligned_functions(pe)
+
     re_path = args.resolved_entries or (args.exe.parent / "resolved_entries.json")
     resolved_count = 0
     if re_path.is_file():
@@ -108,7 +186,8 @@ def main() -> None:
 
     print(
         f"[ww_lift] Seeds: extra={len(WW_EXTRA_SEEDS)}, rtti_vtables={len(rtti_targets)}, "
-        f"resolved_securom={resolved_count}, unique_total={len(seeds)}",
+        f"securom_f_exec={len(sf_targets)}, cc_optional={len(cc_targets)}, "
+        f"resolved_securom={resolved_count}, required_total={len(seeds)}",
         flush=True,
     )
 
@@ -125,6 +204,7 @@ def main() -> None:
         static_longjmp_va=0,
         hook_vas=WW_HOOK_VAS,
         fn_prefix="",
+        optional_seeds=cc_targets,
     )
 
     header = [
